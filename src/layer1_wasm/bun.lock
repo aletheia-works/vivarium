@@ -5,7 +5,7 @@
     "": {
       "name": "@aletheia-works/vivarium-layer1",
       "devDependencies": {
-        "@aletheia-works/coi-serviceworker": "^0.2.0",
+        "@aletheia-works/coi-serviceworker": "^0.2.1",
         "@biomejs/biome": "^2.6.10",
         "@playwright/test": "^1.66.0",
         "@types/node": "^26.6.12",
@@ -15,7 +15,7 @@
     },
   },
   "packages": {
-    "@aletheia-works/coi-serviceworker": ["@aletheia-works/coi-serviceworker@0.2.0", "", {}, "sha512-KtEQ9FfwWGY81EqIXd45GRLeumqOcRuhau5+eWBTVNZAmslvOx6pDLq9L4/MCGcu3PiNqV+QFWOKEzBulwuAGw=="],
+    "@aletheia-works/coi-serviceworker": ["@aletheia-works/coi-serviceworker@0.2.1", "", {}, "sha512-V+J/yINQSyD1d4yzuIBmjeafrxKzhAZBO90TCPOnFlp5UU4zbJcWDRw9SDfp6iP+RETItDS6NI7TLvsUFcTJog=="],
 
     "@biomejs/biome": ["@biomejs/biome@2.6.10", "", { "optionalDependencies": { "@biomejs/cli-android-arm64": "2.6.10", "@biomejs/cli-android-x64": "2.6.10", "@biomejs/cli-darwin-arm64": "2.6.10", "@biomejs/cli-darwin-x64": "2.6.10", "@biomejs/cli-linux-arm64": "2.6.10", "@biomejs/cli-linux-arm64-musl": "2.6.10", "@biomejs/cli-linux-x64": "2.6.10", "@biomejs/cli-linux-x64-musl": "2.6.10", "@biomejs/cli-win32-arm64": "2.6.10", "@biomejs/cli-win32-x64": "2.6.10" }, "bin": { "biome": "bin/biome" } }, "sha512-cpdkEmVimYKUOu9GtaDQs7HEPLknqyfBzlBONfkI05VGR7WkL0kTdQ9Fy/dl7S7Do8KDE3dxO7BJx4teWQRwoQ=="],
 
