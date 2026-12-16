@@ -6,8 +6,7 @@ export interface GetRecipeArgs {
 }
 
 export type GetRecipeResult =
-  | { found: true; recipe: RecipeEntry }
-  | { found: false; error: string };
+  { found: true; recipe: RecipeEntry } | { found: false; error: string };
 
 export async function getRecipe(args: GetRecipeArgs): Promise<GetRecipeResult> {
   const slug = args.slug?.trim();

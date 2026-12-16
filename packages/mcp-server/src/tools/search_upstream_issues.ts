@@ -39,8 +39,7 @@ interface SearchUpstreamIssuesError {
 }
 
 export type SearchUpstreamIssuesResult =
-  | SearchUpstreamIssuesOk
-  | SearchUpstreamIssuesError;
+  SearchUpstreamIssuesOk | SearchUpstreamIssuesError;
 
 const DEFAULT_REPO: Record<string, string> = {
   node: 'nodejs/node',

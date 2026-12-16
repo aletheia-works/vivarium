@@ -35,8 +35,7 @@ export interface RunLayer23VerdictError {
 }
 
 export type RunLayer23VerdictResult =
-  | RunLayer23VerdictOk
-  | RunLayer23VerdictError;
+  RunLayer23VerdictOk | RunLayer23VerdictError;
 
 export interface GhRunResult {
   status: number | null;

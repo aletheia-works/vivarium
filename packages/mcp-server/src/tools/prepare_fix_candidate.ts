@@ -42,8 +42,7 @@ interface PrepareFixCandidateError {
 }
 
 export type PrepareFixCandidateResult =
-  | PrepareFixCandidateOk
-  | PrepareFixCandidateError;
+  PrepareFixCandidateOk | PrepareFixCandidateError;
 
 const GITHUB_REPO_URL_REGEX = /^https?:\/\/github\.com\/[^/]+\/[^/]+\/?$/i;
 

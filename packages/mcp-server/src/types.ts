@@ -52,12 +52,7 @@ export interface VerdictSnapshot {
 }
 
 export type RoundtripStatus =
-  | 'draft'
-  | 'verifying'
-  | 'verified'
-  | 'upstream_open'
-  | 'merged'
-  | 'blocked';
+  'draft' | 'verifying' | 'verified' | 'upstream_open' | 'merged' | 'blocked';
 
 export type VerdictSource = 'layer1-headless' | 'layer2-ghcr';
 

@@ -56,8 +56,7 @@ export interface VerifyAndReportFixError {
 }
 
 export type VerifyAndReportFixResult =
-  | VerifyAndReportFixOk
-  | VerifyAndReportFixError;
+  VerifyAndReportFixOk | VerifyAndReportFixError;
 
 const LAYER_DIRNAME: Record<Layer, string> = {
   1: 'layer1_wasm',
