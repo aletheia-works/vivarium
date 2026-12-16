@@ -140,12 +140,7 @@ export interface ExitDetail {
 }
 
 export type TerminalState =
-  | 'connecting'
-  | 'booting'
-  | 'ready'
-  | 'running'
-  | 'failed'
-  | 'disconnected';
+  'connecting' | 'booting' | 'ready' | 'running' | 'failed' | 'disconnected';
 
 export interface TerminalStrings {
   connecting: string;

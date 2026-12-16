@@ -36,8 +36,7 @@ export interface SessionResult {
 }
 
 export type Outcome =
-  | { ok: true; session: SessionResult }
-  | { ok: false; error: string };
+  { ok: true; session: SessionResult } | { ok: false; error: string };
 
 export interface Decision {
   verdict: 'reproduced' | 'unreproduced';
