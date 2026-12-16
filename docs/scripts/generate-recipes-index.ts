@@ -49,8 +49,7 @@ export interface RecipeGuest {
 export type PendingReason = 'accepted-missing' | 'pin-missing';
 
 export type RecipeState =
-  | { state: 'active' }
-  | { state: 'pending'; reasons: PendingReason[] };
+  { state: 'active' } | { state: 'pending'; reasons: PendingReason[] };
 
 export class RecipeDeclarationError extends Error {
   constructor(slug: string, message: string) {

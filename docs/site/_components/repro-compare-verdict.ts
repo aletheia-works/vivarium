@@ -19,8 +19,7 @@ export interface ValidationError {
 }
 
 export type ValidationResult =
-  | { ok: true; data: VerdictV1 }
-  | { ok: false; error: ValidationError };
+  { ok: true; data: VerdictV1 } | { ok: false; error: ValidationError };
 
 export type Side = 'branch' | 'original';
 
