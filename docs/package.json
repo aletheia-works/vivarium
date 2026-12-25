@@ -36,6 +36,6 @@
     "typescript": "^7.1.2"
   },
   "dependencies": {
-    "lucide-react": "^1.94.0"
+    "lucide-react": "^1.95.0"
   }
 }
