@@ -8,7 +8,7 @@ ruff = "latest"
 tombi = "latest"
 rumdl = "latest"
 shellcheck = "latest"
-actionlint = "latest"
+arbitre = "latest"
 jq = "latest"
 jsonschema = "latest"
 rust = { version = "latest", components = "rustfmt,clippy", targets = "wasm32-wasip1" }
@@ -337,7 +337,7 @@ description = "rumdl — apply Markdown autofix (in-place)"
 run = "rumdl fmt ."
 
 [tasks."lint:all"]
-description = "Run all formatters/linters (read-only) — Biome + Mago + Ruff + Tombi + rumdl + Rust + ShellCheck + actionlint + OpenTofu"
+description = "Run all formatters/linters (read-only) — Biome + Mago + Ruff + Tombi + rumdl + Rust + ShellCheck + arbitre + OpenTofu"
 depends = ["docs:check", "php:check", "python:check", "toml:check", "markdown:check", "rust:check", "shell:check", "actions:check", "fixed-guest-builder:check", "mcp:check", "repro:check", "infra:check", "infra:aws:check"]
 
 [tasks."lint:all:fix"]
