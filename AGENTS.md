@@ -216,7 +216,11 @@ gh api repos/<owner>/<repo>/commits/<tag-or-branch> --jq '.sha'
 
 If a newer major bumps an action's interface and migration is
 non-trivial, pin the older major's latest SHA with a comment
-explaining the deliberate hold (`# pinned at v3 until <link>`).
+explaining the deliberate hold (`# pinned at v3 until <link>`), and add
+an `ignore` entry for the action to
+[`.github/dependabot.yml`](.github/dependabot.yml) in the same PR.
+Dependabot does not read the comment, and its PRs, majors included,
+merge by themselves once the required checks pass.
 
 ### 4.8 Toolchain (mise-managed)
 
