@@ -6,9 +6,9 @@ const S = pick(
   { pending: 'Ruby.wasm runtime を読み込み中…' },
 );
 
-export const DEFAULT_RUBY_WASM_VERSION = '2.10.1';
+export const DEFAULT_RUBY_WASM_VERSION = '2.11.1';
 
-export const DEFAULT_RUBY_VERSION = '4.0';
+export const DEFAULT_RUBY_VERSION = '4.1';
 
 export const DEFAULT_WASI_SHIM_VERSION = '0.4.2';
 
