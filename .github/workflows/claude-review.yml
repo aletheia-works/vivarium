@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   review:
-    uses: aletheia-works/.github/.github/workflows/claude-review.yml@1e73b9f63b23a26b45688ec4fb9f1d6cefc262a0 # v1.9.1
+    uses: aletheia-works/.github/.github/workflows/claude-review.yml@68708a82e7e8623767f1f7d4c5d22168f7e21886 # v3.0.0
     with:
       rules: >-
         AGENTS.md, the README.md nearest the changed code, and any spec page under docs/site/*/spec/
