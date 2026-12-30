@@ -12,4 +12,4 @@ permissions:
 
 jobs:
   assign:
-    uses: aletheia-works/.github/.github/workflows/assign.yml@7909fa16779b51ed8ddd86d5077f11b7ce7901bd # v1.5.1
+    uses: aletheia-works/.github/.github/workflows/assign.yml@ff8a89828194b6afe8e1a4f2de0a55a493a4d7f0 # v1.10.0
