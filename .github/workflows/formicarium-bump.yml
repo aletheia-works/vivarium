@@ -7,6 +7,7 @@ on:
 
 permissions:
   contents: read
+  id-token: write
 
 concurrency:
   group: formicarium-bump
@@ -54,13 +55,13 @@ jobs:
           } > "${RUNNER_TEMP}/body.md"
           echo "changed=true" >> "${GITHUB_OUTPUT}"
 
+      # A manual run also verifies token minting when no bump is needed.
       - name: Get an aletheia-works-bot token
-        if: steps.bump.outputs.changed == 'true'
+        if: steps.bump.outputs.changed == 'true' || github.event_name == 'workflow_dispatch'
         id: app-token
         uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
           client-id: ${{ vars.BOT_CLIENT_ID }}
-          private-key: ${{ secrets.BOT_PRIVATE_KEY }}
           permission-contents: write
           permission-pull-requests: write
 
