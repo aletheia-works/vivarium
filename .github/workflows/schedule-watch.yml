@@ -65,6 +65,7 @@ jobs:
       CONCLUSION: ${{ github.event.workflow_run.conclusion }}
       SOURCE_TITLE: ${{ github.event.workflow_run.display_title }}
       SOURCE_STARTED: ${{ github.event.workflow_run.run_started_at }}
+      SOURCE_FINISHED: ${{ github.event.workflow_run.updated_at }}
       SOURCE_RUN: ${{ github.event.workflow_run.id }}
       SOURCE_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
       RUN_URL: ${{ github.event.workflow_run.html_url }}
@@ -78,5 +79,5 @@ jobs:
           set -euo pipefail
           python3 scripts/schedule-watch.py report-run --repo "$GITHUB_REPOSITORY" \
             --path "$SOURCE_PATH" --conclusion "$CONCLUSION" --title "$SOURCE_TITLE" \
-            --started "$SOURCE_STARTED" \
+            --started "$SOURCE_STARTED" --finished "$SOURCE_FINISHED" \
             --run-id "$SOURCE_RUN" --attempt "$SOURCE_ATTEMPT" --run-url "$RUN_URL"

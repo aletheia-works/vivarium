@@ -276,34 +276,49 @@ def operation_title(name, title, run_id):
     return name
 
 
-def release_reports(jobs, run_url, title, run_id, conclusion, started):
+def executed(job):
+    return job["conclusion"] == "success" or (
+        job["conclusion"] != "skipped"
+        and any(
+            step.get("started_at") and step.get("conclusion") != "skipped"
+            for step in job.get("steps", [])
+        )
+    )
+
+
+def release_reports(jobs, run_url, title, run_id, conclusion, started, finished=None):
     grouped = {}
     incomplete = set()
+    rejected_input = {}
     for job in jobs:
         result = job["conclusion"]
         if result == "skipped":
             continue
         name = job["name"]
         if name == "Validate fixed guest bump":
-            # Invalid manual input already fails the dispatch with a clear
-            # diagnostic. It cannot recover on rerun with the same inputs.
-            continue
-        operation = RELEASE_OPERATIONS.get(name.split(" / ", 1)[0], "Release (unmapped job)")
-        key = operation_title(operation, title, run_id)
-        if (
-            result == "cancelled"
-            and conclusion != "timed_out"
-            and not any(
-                step.get("started_at") and step.get("conclusion") != "skipped"
+            if result == "success":
+                continue
+            key = operation_title("fixed-guest-bump", title, run_id)
+            # A valid target with any validation failure is an operational
+            # failure. Only an invalid target rejected by the actual input
+            # check is an operator error rather than a bug.
+            if key.startswith("fixed-guest-bump invalid input") and any(
+                step.get("name") == "Refuse invalid input before the bump queue"
+                and step.get("conclusion") == "failure"
                 for step in job.get("steps", [])
-            )
-        ):
+            ):
+                rejected_input[key] = ([], parse_time(job.get("started_at") or started))
+                continue
+        else:
+            operation = RELEASE_OPERATIONS.get(name.split(" / ", 1)[0], "Release (unmapped job)")
+            key = operation_title(operation, title, run_id)
+        if result == "cancelled" and conclusion != "timed_out" and not executed(job):
             # A pending job superseded by a new run never executed. If a
             # matrix was only partly run, its successful jobs prove nothing.
             incomplete.add(key)
             continue
         grouped.setdefault(key, []).append(job)
-    reports = {}
+    reports = dict(rejected_input)
     for key, active in grouped.items():
         failed = [job for job in active if job["conclusion"] != "success"]
         if not failed and key in incomplete:
@@ -315,7 +330,7 @@ def release_reports(jobs, run_url, title, run_id, conclusion, started):
         # A delayed parent completion cannot close a newer failure. Use
         # the failed jobs' completion time, or the successful jobs' start.
         stamp = (
-            max(parse_time(job.get("completed_at") or started) for job in failed)
+            max(parse_time(job.get("completed_at") or finished or started) for job in failed)
             if failed
             else min(parse_time(job.get("started_at") or started) for job in active)
         )
@@ -402,16 +417,26 @@ def recovered_after(repo, path, operation, observed, run_id, call):
                 jobs = attempt_jobs(repo, run["id"], run["run_attempt"], call)
                 if (
                     operation == f"Release startup (run {run_id})"
-                    and jobs
+                    and any(executed(job) for job in jobs)
                     and parse_time(started) > observed
                 ):
                     return True
                 result = release_reports(
-                    jobs, run["html_url"], title, run["id"], run["conclusion"], started
+                    jobs,
+                    run["html_url"],
+                    title,
+                    run["id"],
+                    run["conclusion"],
+                    started,
+                    run["updated_at"],
                 ).get(operation)
                 if result is not None and not result[0] and result[1] > observed:
                     return True
-            elif run["conclusion"] == "success" and parse_time(started) > observed:
+            elif (
+                run.get("event") in {"schedule", "workflow_dispatch"}
+                and run["conclusion"] == "success"
+                and parse_time(started) > observed
+            ):
                 name = Path(path).stem
                 if name in {"fixed-guest-build", "fixed-guest-release", "fixed-guest-bump"}:
                     name = title or f"{name} (run {run['id']})"
@@ -424,16 +449,18 @@ def recovered_after(repo, path, operation, observed, run_id, call):
     return False
 
 
-def report_run(repo, path, conclusion, run_id, attempt, run_url, title, started, call=gh):
+def report_run(
+    repo, path, conclusion, run_id, attempt, run_url, title, started, call=gh, *, finished=None
+):
     if path == ".github/workflows/release.yml":
         jobs = attempt_jobs(repo, run_id, attempt, call)
-        reports = release_reports(jobs, run_url, title, run_id, conclusion, started)
+        reports = release_reports(jobs, run_url, title, run_id, conclusion, started, finished)
         if not jobs and conclusion in {"failure", "timed_out"}:
             reports[f"Release startup (run {run_id})"] = (
                 [f"- {conclusion}: {run_url}"],
-                parse_time(started),
+                parse_time(finished or started),
             )
-        elif jobs and attempt > 1:
+        elif attempt > 1 and any(executed(job) for job in jobs):
             # A rerun which reached the jobs has recovered the startup
             # condition even if a subsequent operation fails separately.
             reports[f"Release startup (run {run_id})"] = ([], parse_time(started))
@@ -470,14 +497,15 @@ def report_run(repo, path, conclusion, run_id, attempt, run_url, title, started,
     if name in {"fixed-guest-build", "fixed-guest-release", "fixed-guest-bump"}:
         name = title or f"{name} (run {run_id})"
     lines = [] if conclusion == "success" else [f"- `{name}` {conclusion}: {run_url}"]
+    observed = parse_time((finished or started) if lines else started)
     report(
         repo,
         f"{name} failed on schedule",
         lines,
         run_url,
         call,
-        observed=parse_time(started),
-        recovered=lambda: recovered_after(repo, path, name, parse_time(started), run_id, call),
+        observed=observed,
+        recovered=lambda: recovered_after(repo, path, name, observed, run_id, call),
     )
 
 
@@ -663,7 +691,30 @@ def self_test():
         )
         == {}
     )
-    assert reports([{"name": "Validate fixed guest bump", "conclusion": "failure"}]) == {}
+    validation = {
+        "name": "Validate fixed guest bump",
+        "conclusion": "failure",
+        "steps": [
+            {
+                "name": "Refuse invalid input before the bump queue",
+                "conclusion": "failure",
+                "started_at": stamp,
+            }
+        ],
+    }
+    assert reports([validation], title="Release manual fixed-guest-bump select-role in ") == {
+        "fixed-guest-bump invalid input (run 12)": ([], t)
+    }
+    valid_title = "Release manual fixed-guest-bump baseline in src/layer1_wasm/jj/recipe.json"
+    assert reports([dict(validation, steps=[])], title=valid_title) == {
+        "bump baseline in src/layer1_wasm/jj/recipe.json": (
+            ["- `Validate fixed guest bump` failure: run"],
+            t,
+        )
+    }
+    assert not executed({"conclusion": "cancelled", "steps": []})
+    assert not executed({"conclusion": "skipped", "steps": []})
+    assert executed({"conclusion": "success", "steps": []})
 
     class RunGh(FakeGh):
         def __call__(self, *args):
@@ -796,6 +847,94 @@ def self_test():
     )
     assert any(c[1:3] == ("close", "19") for c in fake.calls), fake.calls
 
+    class DirectGh(FakeGh):
+        def __init__(self, event, success_start):
+            super().__init__()
+            self.event, self.success_start = event, success_start
+
+        def __call__(self, *args):
+            if args[0] == "api":
+                return json.dumps(
+                    [
+                        {
+                            "workflow_runs": [
+                                {
+                                    "id": 23,
+                                    "head_branch": "main",
+                                    "head_repository": {"full_name": "o/r"},
+                                    "updated_at": (t + timedelta(hours=2)).isoformat(),
+                                    "run_started_at": self.success_start,
+                                    "display_title": "repro-regression",
+                                    "event": self.event,
+                                    "conclusion": "success",
+                                }
+                            ]
+                        }
+                    ]
+                )
+            return super().__call__(*args)
+
+    # Push runs omit the scheduled drift step, and success during an
+    # eventually failing run must not count as later recovery either.
+    for event, success_start in [("push", newer), ("workflow_dispatch", earlier)]:
+        fake = DirectGh(event, success_start)
+        report_run(
+            "o/r",
+            ".github/workflows/repro-regression.yml",
+            "failure",
+            12,
+            1,
+            "run",
+            "repro-regression",
+            (t - timedelta(hours=2)).isoformat(),
+            fake,
+            finished=stamp,
+        )
+        assert fake.verbs() == ["create"], fake.calls
+    fake = DirectGh("workflow_dispatch", newer)
+    report_run(
+        "o/r",
+        ".github/workflows/repro-regression.yml",
+        "failure",
+        12,
+        1,
+        "run",
+        "repro-regression",
+        earlier,
+        fake,
+        finished=stamp,
+    )
+    assert fake.verbs() == [], fake.calls
+
+    class PendingGh(RunGh):
+        def __call__(self, *args):
+            if (
+                args[0] == "api"
+                and args[-1] == "repos/o/r/actions/runs/12/attempts/2/jobs?per_page=100"
+            ):
+                return json.dumps(
+                    [
+                        {
+                            "jobs": [
+                                {
+                                    "name": "Update release PR or create release",
+                                    "conclusion": "cancelled",
+                                    "steps": [],
+                                }
+                            ]
+                        }
+                    ]
+                )
+            return super().__call__(*args)
+
+    fake = PendingGh(
+        [startup], {19: {"body": f"<!-- schedule-watch-observed: {earlier} -->", "comments": []}}
+    )
+    report_run(
+        "o/r", ".github/workflows/release.yml", "cancelled", 12, 2, "run", "title", stamp, fake
+    )
+    assert fake.verbs() == [], fake.calls
+
     class FailingGh(RunGh):
         def __call__(self, *args):
             if args[:2] == ("issue", "create") and any(
@@ -850,6 +989,7 @@ def main():
     run.add_argument("--conclusion", required=True)
     run.add_argument("--title", required=True)
     run.add_argument("--started", required=True)
+    run.add_argument("--finished", required=True)
     run.add_argument("--run-id", type=int, required=True)
     run.add_argument("--attempt", type=int, required=True)
     run.add_argument("--run-url", required=True)
@@ -869,6 +1009,7 @@ def main():
             args.run_url,
             args.title,
             args.started,
+            finished=args.finished,
         )
     elif args.command == "report":
         lines = [line for line in sys.stdin.read().splitlines() if line.strip()]
