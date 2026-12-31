@@ -1,9 +1,7 @@
 name: formicarium-bump
 
 on:
-  schedule:
-    - cron: '30 1 * * *'
-  workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
@@ -16,7 +14,7 @@ concurrency:
 jobs:
   bump:
     name: bump the formicarium pin
-    if: github.repository_owner == 'aletheia-works' && github.ref == 'refs/heads/main'
+    if: github.repository == 'aletheia-works/vivarium' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:

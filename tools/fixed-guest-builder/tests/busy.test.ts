@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { checkNotBusy, isBuildJob } from '../src/busy.ts';
+import { checkNotBusy, isBuildJob, isBumpJob } from '../src/busy.ts';
 import { BuildError } from '../src/errors.ts';
 import { createGitHubApi } from '../src/github.ts';
 import { FakeGitHub } from './helpers/fake-github.ts';
@@ -95,6 +95,32 @@ describe('checkNotBusy', () => {
     expect(isBuildJob(job('build biome'))).toBe(true);
     expect(isBuildJob(job('release / prepare'))).toBe(false);
     expect(isBuildJob(job('release / publish 0123'))).toBe(false);
+  });
+
+  test('counts only fixed-guest bump jobs in the shared Release entrypoint', async () => {
+    const api = new FakeGitHub();
+    api.runs = [
+      { id: 10, status: 'in_progress' },
+      { id: 11, status: 'in_progress' },
+    ];
+    const job = (name: string) => ({
+      name,
+      status: 'in_progress',
+      conclusion: null,
+      steps: [],
+    });
+    api.jobs.set(11, [
+      job('Update release PR or create release'),
+      job('upstream-bump / bump example upstream'),
+    ]);
+    expect(
+      await errorCode(checkNotBusy(api, 'release.yml', 10, isBumpJob)),
+    ).toBeUndefined();
+    api.jobs.set(11, [job('fixed-guest-bump / bump baseline')]);
+    expect(
+      await errorCode(checkNotBusy(api, 'release.yml', 10, isBumpJob)),
+    ).toBe('BUSY');
+    expect(isBumpJob(job('bump fix'))).toBe(true);
   });
 
   test('passes when nothing else runs and refuses a missing run id', async () => {

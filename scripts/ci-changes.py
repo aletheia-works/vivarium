@@ -40,6 +40,7 @@ RULES = (
             ".github/workflows/fixed-guest-watch.yml",
         ),
     ),
+    ({"builder", "docs", "repro"}, (".github/workflows/release.yml",)),
     # docs/scripts imports the builder's sources and reads its tools.json.
     ({"builder", "docs", "repro"}, ("tools/fixed-guest-builder/",)),
     # The docs build counts the MCP tools; the release tests read the manifests.
@@ -154,6 +155,7 @@ def self_test():
         "tools/fixed-guest-builder/tests/key.test.ts": {"builder"},
         "tools/fixed-guest-builder/bunfig.toml": {"builder"},
         ".github/workflows/fixed-guest-release.yml": {"builder"},
+        ".github/workflows/release.yml": {"builder", "docs", "repro"},
         ".github/workflows/fixed-guest-prune.yml": {"builder"},
         ".github/workflows/fixed-guest-watch.yml": {"builder"},
         ".github/workflows/test-fixed-guest-builder.yml": {"builder"},

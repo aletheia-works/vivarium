@@ -5,6 +5,7 @@ import re
 import subprocess
 import sys
 from datetime import UTC, datetime, timedelta
+from itertools import pairwise
 from pathlib import Path
 
 WORKFLOWS = Path(".github/workflows")
@@ -90,11 +91,80 @@ def gh(*args):
     return subprocess.run(["gh", *args], check=True, capture_output=True, text=True).stdout
 
 
+def release_runs(call, api, event, start):
+    # A busy shared entrypoint can have more than 100 runs in the lookback.
+    pages = json.loads(
+        call(
+            "api",
+            "--method",
+            "GET",
+            "--paginate",
+            "--slurp",
+            f"{api}/runs",
+            "-f",
+            f"event={event}",
+            "-f",
+            f"created=>={start.isoformat()}",
+            "-F",
+            "per_page=100",
+        )
+    )
+    return [run for page in pages for run in page["workflow_runs"]]
+
+
+def release_problems(api, crons, workflow, now, call):
+    if workflow["state"] != "active":
+        return [f"- `release.yml` is {workflow['state']}."]
+    runs = release_runs(call, api, "schedule", now - LOOKBACK)
+    # A changed workflow must not reset its grace on every subsequent edit.
+    # On the original migration only, the existing push history gives the
+    # first run of the new format, bounded by a preceding old-format run.
+    migration = None
+    if any(
+        not any(run.get("display_title") == f"Release schedule {cron}" for run in runs)
+        for cron in crons
+    ):
+        pushes = sorted(
+            release_runs(call, api, "push", now - LOOKBACK), key=lambda run: run["created_at"]
+        )
+        for old, new in pairwise(pushes):
+            if (
+                old.get("display_title") != "Release on main"
+                and new.get("display_title") == "Release on main"
+            ):
+                migration = parse_time(new["created_at"])
+                break
+    lines = []
+    for cron in crons:
+        matches = [run for run in runs if run.get("display_title") == f"Release schedule {cron}"]
+        latest = max(matches, key=lambda run: run["created_at"], default=None)
+        due = last_fire([cron], now - GRACE)
+        if latest is None and migration is not None and due is not None and due < migration:
+            continue
+        line = problem(f"release.yml ({cron})", [cron], workflow, latest, now)
+        if line:
+            lines.append(line)
+    # If startup failed before the run name was evaluated, do not let an
+    # unrelated cron's later success mask the failure. A rerun updates this
+    # same run's conclusion. Keep the evidence for the longest interval.
+    for run in runs:
+        if (
+            run.get("conclusion") == "startup_failure"
+            and parse_time(run["created_at"]) >= now - timedelta(days=8)
+            and not any(run.get("display_title") == f"Release schedule {cron}" for cron in crons)
+        ):
+            lines.append(f"- `release.yml` failed to start: {run['html_url']}")
+    return lines
+
+
 def check(repo, now, call=gh):
     lines = []
     for file, crons in scheduled_workflows().items():
         api = f"repos/{repo}/actions/workflows/{file}"
         workflow = json.loads(call("api", api))
+        if file == "release.yml":
+            lines.extend(release_problems(api, crons, workflow, now, call))
+            continue
         runs = json.loads(call("api", f"{api}/runs?event=schedule&per_page=1"))["workflow_runs"]
         line = problem(file, crons, workflow, runs[0] if runs else None, now)
         if line:
@@ -190,9 +260,47 @@ def self_test():
     assert problem("a.yml", daily, new, None, t) is None
 
     found = scheduled_workflows()
-    assert SELF not in found and "upstream-bump.yml" in found, found
+    assert SELF not in found and "release.yml" in found and "upstream-bump.yml" not in found, found
     for crons in found.values():
         assert last_fire(crons, t) is not None, crons
+
+    # The recent run of a daily cron cannot conceal a missing weekly cron.
+    cron_a, cron_b = "30 1 * * *", "23 0 * * 1"
+    ran_a = dict(run, display_title=f"Release schedule {cron_a}")
+    ran_b = dict(run, display_title=f"Release schedule {cron_b}")
+
+    def release_history(scheduled, pushes=()):
+        def call(*args):
+            assert "--paginate" in args and "--slurp" in args
+            rows = scheduled if "event=schedule" in args else pushes
+            return json.dumps([{"workflow_runs": rows[:1]}, {"workflow_runs": rows[1:]}])
+
+        return call
+
+    assert (
+        release_problems("api", [cron_a, cron_b], active, t, release_history([ran_a, ran_b])) == []
+    )
+    missing = release_problems("api", [cron_a, cron_b], active, t, release_history([ran_a]))
+    assert len(missing) == 1 and cron_b in missing[0], missing
+    unknown_start = dict(started, display_title="Release", html_url="bad")
+    problems = release_problems(
+        "api", [cron_a, cron_b], active, t, release_history([ran_a, ran_b, unknown_start])
+    )
+    assert problems == ["- `release.yml` failed to start: bad"], problems
+    migrated = dict(run, created_at="2026-10-26T08:00:00Z", display_title="Release on main")
+    prior = dict(run, created_at="2026-10-25T08:00:00Z", display_title="ci: old release")
+    assert (
+        release_problems("api", [cron_a], active, t, release_history([], [prior, migrated])) == []
+    )
+    # The grace expires based on the original migration, not a later push.
+    later = dict(migrated, created_at="2026-10-27T15:00:00Z")
+    assert release_problems(
+        "api",
+        [cron_a],
+        active,
+        t + timedelta(days=1),
+        release_history([], [prior, migrated, later]),
+    )
 
     title = "Scheduled workflows did not run"
     mine = {"number": 7, "title": title, "author": {"login": BOT}}

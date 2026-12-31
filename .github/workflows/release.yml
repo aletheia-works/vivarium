@@ -1,19 +1,49 @@
 name: Release
 
+# One trusted main entrypoint for the existing App. The scheduled operation
+# names distinguish the independent crons in schedule-watch.
+run-name: >-
+  ${{
+  github.event_name == 'schedule' && format('Release schedule {0}', github.event.schedule)
+  || github.event_name == 'workflow_dispatch' && format('Release manual {0}', inputs.operation)
+  || github.event_name == 'workflow_run' && format('Release after {0}', github.event.workflow_run.name)
+  || 'Release on main' }}
+
 on:
   push:
     branches: [main]
+  schedule:
+    - cron: '0 0 * * 1'
+    - cron: '23 0 * * 1'
+    - cron: '0 1 * * *'
+    - cron: '30 1 * * *'
   workflow_dispatch:
+    inputs:
+      operation:
+        description: Which bot operation to run
+        type: choice
+        default: release
+        options:
+          - release
+          - merge-release
+          - runtime-bump
+          - upstream-bump
+          - formicarium-bump
+          - retire-merged
+          - fixed-guest-bump
+      recipe:
+        description: Recipe path for fixed-guest-bump only
+        type: string
+      role:
+        description: Guest role for fixed-guest-bump only
+        type: choice
+        default: baseline
+        options: [baseline, fix]
   workflow_run:
-    workflows: ['Terraform Apply']
+    workflows: ['Terraform Apply', Dependabot auto-merge, Polyglot lint autofix, repro-regression, fixed-guest-build, fixed-guest-release]
     types: [completed]
 
-permissions:
-  contents: read
-
-concurrency:
-  group: release-please
-  cancel-in-progress: false
+permissions: {}
 
 jobs:
   release:
@@ -21,9 +51,19 @@ jobs:
     if: >-
       github.repository == 'aletheia-works/vivarium' &&
       github.ref == 'refs/heads/main' &&
-      (github.event_name != 'workflow_run' ||
-        (github.event.workflow_run.conclusion == 'success' &&
+      (github.event_name == 'push' ||
+        (github.event_name == 'workflow_dispatch' && inputs.operation == 'release') ||
+        (github.event_name == 'workflow_run' &&
+         github.event.workflow_run.path == '.github/workflows/terraform-apply.yml' &&
+         github.event.workflow_run.conclusion == 'success' &&
+         github.event.workflow_run.head_repository.full_name == github.repository &&
          github.event.workflow_run.head_branch == 'main'))
+    permissions:
+      contents: read
+      id-token: write
+    concurrency:
+      group: release-please
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -32,7 +72,6 @@ jobs:
         uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
           client-id: ${{ vars.BOT_CLIENT_ID }}
-          private-key: ${{ secrets.BOT_PRIVATE_KEY }}
           permission-contents: write
           permission-issues: write
           permission-pull-requests: write
@@ -51,3 +90,652 @@ jobs:
           target-branch: main
           config-file: .github/release-please-config.json
           manifest-file: .github/release-please-manifest.json
+
+  merge:
+    name: Enable release PR auto-merge
+    if: >-
+      github.repository == 'aletheia-works/vivarium' &&
+      github.ref == 'refs/heads/main' &&
+      ((github.event_name == 'schedule' && github.event.schedule == '23 0 * * 1') ||
+       (github.event_name == 'workflow_dispatch' && inputs.operation == 'merge-release'))
+    permissions:
+      contents: read
+      id-token: write
+    concurrency:
+      group: release-please
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Get an aletheia-works-bot token
+        id: app-token
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ vars.BOT_CLIENT_ID }}
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Enable auto-merge for the pending release
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          candidates=$(gh pr list --repo "$REPO" --state open --base main \
+            --head release-please--branches--main--components--vivarium \
+            --label 'autorelease: pending' \
+            --json number,author,isDraft,isCrossRepository,headRefOid \
+            --jq '[.[] | select(.author.login == "app/aletheia-works-bot" and
+              .isDraft == false and .isCrossRepository == false)]')
+          count=$(jq 'length' <<< "$candidates")
+          if [ "$count" -eq 0 ]; then
+            echo '::notice::No eligible release PR is pending.'
+            exit 0
+          fi
+          if [ "$count" -ne 1 ]; then
+            echo '::error::Expected exactly one release PR; refusing to select one.'
+            exit 1
+          fi
+          number=$(jq -r '.[0].number' <<< "$candidates")
+          head=$(jq -r '.[0].headRefOid' <<< "$candidates")
+          gh pr merge "$number" --repo "$REPO" --squash --auto --match-head-commit "$head"
+
+  runtime-bump:
+    name: bump Layer 1 runtimes
+    if: >-
+      github.repository == 'aletheia-works/vivarium' &&
+      github.ref == 'refs/heads/main' &&
+      ((github.event_name == 'schedule' && github.event.schedule == '0 0 * * 1') ||
+       (github.event_name == 'workflow_dispatch' && inputs.operation == 'runtime-bump') ||
+       (github.event_name == 'workflow_run' &&
+        github.event.workflow_run.path == '.github/workflows/repro-regression.yml' &&
+        github.event.workflow_run.event == 'workflow_dispatch' &&
+        github.event.workflow_run.head_repository.full_name == github.repository &&
+        github.event.workflow_run.head_branch == 'main' &&
+        contains(fromJSON('["success", "failure"]'), github.event.workflow_run.conclusion)))
+    permissions:
+      contents: read
+      id-token: write
+    concurrency:
+      group: runtime-bump
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup mise (bun)
+        uses: jdx/mise-action@a5ec3d509d64a7ab52a24d42140b1d69468bb72d # v5.7.1
+        with:
+          install: true
+          cache: true
+          experimental: true
+          install_args: bun
+
+      - name: Move runtime pins to their latest releases
+        id: bump
+        env:
+          BUMP_TITLE_FILE: ${{ runner.temp }}/title.txt
+        run: |
+          set -euo pipefail
+          (cd src/layer1_wasm && bun run scripts/bump-runtimes.ts) > "${RUNNER_TEMP}/bump.md"
+          if git diff --quiet; then
+            echo "Every Layer 1 runtime pin is already on its latest release."
+            echo "changed=false" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+          cat "${RUNNER_TEMP}/bump.md" >> "${GITHUB_STEP_SUMMARY}"
+          echo "title=$(cat "${BUMP_TITLE_FILE}")" >> "${GITHUB_OUTPUT}"
+          {
+            cat "${RUNNER_TEMP}/bump.md"
+            echo
+            echo "This pull request's own repro-regression run re-checks every Layer 1 recipe on the new runtimes, and the pull request merges itself once the required checks pass. A recipe whose verdict flips is a result, not a breakage: the bundled library or the runtime changed underneath it."
+          } > "${RUNNER_TEMP}/body.md"
+          echo "changed=true" >> "${GITHUB_OUTPUT}"
+
+      - name: Get an aletheia-works-bot token
+        if: steps.bump.outputs.changed == 'true'
+        id: app-token
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ vars.BOT_CLIENT_ID }}
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Open or update the bump pull request
+        if: steps.bump.outputs.changed == 'true'
+        uses: ./.github/actions/bot-pull-request
+        with:
+          token: ${{ steps.app-token.outputs.token }}
+          branch: chore/bump-layer1-runtimes
+          title: ${{ steps.bump.outputs.title }}
+          body-path: ${{ runner.temp }}/body.md
+
+  upstream-bump:
+    if: >-
+      github.repository == 'aletheia-works/vivarium' &&
+      github.ref == 'refs/heads/main' &&
+      ((github.event_name == 'schedule' && github.event.schedule == '0 1 * * *') ||
+       (github.event_name == 'workflow_dispatch' && inputs.operation == 'upstream-bump'))
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/upstream-bump.yml
+
+  retire-merged:
+    if: >-
+      github.repository == 'aletheia-works/vivarium' &&
+      github.ref == 'refs/heads/main' &&
+      ((github.event_name == 'schedule' && github.event.schedule == '30 1 * * *') ||
+       (github.event_name == 'workflow_dispatch' && inputs.operation == 'retire-merged'))
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/retire-merged.yml
+
+  formicarium-bump:
+    if: >-
+      github.repository == 'aletheia-works/vivarium' &&
+      github.ref == 'refs/heads/main' &&
+      ((github.event_name == 'schedule' && github.event.schedule == '30 1 * * *') ||
+       (github.event_name == 'workflow_dispatch' && inputs.operation == 'formicarium-bump'))
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/formicarium-bump.yml
+
+  fixed-guest-bump:
+    if: >-
+      github.repository == 'aletheia-works/vivarium' &&
+      github.ref == 'refs/heads/main' &&
+      github.event_name == 'workflow_dispatch' && inputs.operation == 'fixed-guest-bump'
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    uses: ./.github/workflows/fixed-guest-bump.yml
+    with:
+      recipe: ${{ inputs.recipe }}
+      role: ${{ inputs.role }}
+
+  fixed-guest-accept:
+    name: Accept fixed guest release
+    if: >-
+      github.repository == 'aletheia-works/vivarium' &&
+      github.ref == 'refs/heads/main' &&
+      github.event_name == 'workflow_run' &&
+      (github.event.workflow_run.path == '.github/workflows/fixed-guest-build.yml' ||
+       github.event.workflow_run.path == '.github/workflows/fixed-guest-release.yml') &&
+      github.event.workflow_run.event == 'workflow_dispatch' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.head_branch == 'main' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    steps:
+      - name: Verify the completed publish run
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const event = context.payload.workflow_run;
+            const { data: run } = await github.rest.actions.getWorkflowRun({
+              ...context.repo, run_id: event.id,
+            });
+            const repo = context.payload.repository;
+            const paths = ['.github/workflows/fixed-guest-build.yml',
+              '.github/workflows/fixed-guest-release.yml'];
+            if (run.repository?.id !== repo.id || run.head_repository?.id !== repo.id ||
+                run.head_branch !== 'main' || run.event !== 'workflow_dispatch' ||
+                run.conclusion !== 'success' || !paths.includes(run.path) ||
+                run.head_sha !== event.head_sha || run.run_attempt !== event.run_attempt) {
+              core.setFailed('The published artifact is not from the verified main build/release run.');
+              return;
+            }
+            const jobs = await github.paginate(github.rest.actions.listJobsForWorkflowRunAttempt, {
+              ...context.repo, run_id: run.id, attempt_number: run.run_attempt, per_page: 100,
+            });
+            const published = jobs.filter(job =>
+              /^(release \/ )?publish [a-f0-9]{64}$/.test(job.name) && job.conclusion === 'success');
+            if (published.length !== 1) {
+              core.setFailed('Expected exactly one successful plan-bound publish job.');
+            }
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+
+      - name: Setup mise (bun)
+        uses: jdx/mise-action@a5ec3d509d64a7ab52a24d42140b1d69468bb72d # v5.7.1
+        with:
+          install: true
+          cache: true
+          experimental: true
+          install_args: bun
+
+      - name: Install the builder's locked dependencies
+        working-directory: tools/fixed-guest-builder
+        run: bun install --frozen-lockfile
+
+      - name: Fetch the published build
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: fixed-guest-published
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/fgb-published
+
+      - name: Accept the build in the recipes that declare its source
+        id: accept
+        working-directory: tools/fixed-guest-builder
+        run: |
+          set -euo pipefail
+          bun run src/cli.ts accept \
+            --published "${RUNNER_TEMP}/fgb-published/published.json" \
+            --layer1 "${GITHUB_WORKSPACE}/src/layer1_wasm" > "${RUNNER_TEMP}/accept.json"
+          cat "${RUNNER_TEMP}/accept.json"
+          build=$(jq -c .build "${RUNNER_TEMP}/fgb-published/published.json")
+          tag=$(jq -r .tag "${RUNNER_TEMP}/fgb-published/published.json")
+          key=$(jq -r .build.buildKey "${RUNNER_TEMP}/fgb-published/published.json")
+          tool=$(jq -r .build.tool "${RUNNER_TEMP}/fgb-published/published.json")
+          {
+            echo "changed=$(jq -r .changed "${RUNNER_TEMP}/accept.json")"
+            echo "branch=fixed-guest-accept/${tool}-${key:0:12}"
+            echo "title=chore(layer1): accept the ${tool} build ${key:0:12}"
+          } >> "${GITHUB_OUTPUT}"
+          {
+            echo "Accepts the ${tool} build published as \`${tag}\` in every recipe guest that declares its tool, repository and commit."
+            echo
+            echo '```json'
+            echo "${build}"
+            jq .changes "${RUNNER_TEMP}/accept.json"
+            echo '```'
+            echo
+            echo "This pull request's own CI stages the accepted builds and re-runs the recipes, and the pull request merges itself once the required checks pass."
+          } > "${RUNNER_TEMP}/body.md"
+
+      - name: Get an aletheia-works-bot token
+        if: steps.accept.outputs.changed == 'true'
+        id: app-token
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ vars.BOT_CLIENT_ID }}
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Open or update the pull request
+        if: steps.accept.outputs.changed == 'true'
+        uses: ./.github/actions/bot-pull-request
+        with:
+          token: ${{ steps.app-token.outputs.token }}
+          branch: ${{ steps.accept.outputs.branch }}
+          title: ${{ steps.accept.outputs.title }}
+          body-path: ${{ runner.temp }}/body.md
+
+  dependabot-auto-merge:
+    name: Enable Dependabot auto-merge
+    if: >-
+      github.repository == 'aletheia-works/vivarium' &&
+      github.ref == 'refs/heads/main' &&
+      github.event_name == 'workflow_run' &&
+      github.event.workflow_run.path == '.github/workflows/dependabot-auto-merge.yml' &&
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    permissions:
+      contents: read
+      pull-requests: write # Report failures on the verified PR even if App auth fails.
+      id-token: write
+    concurrency:
+      group: dependabot-auto-merge-${{ github.event.workflow_run.head_sha }}
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      # The workflow_run payload can have an empty pull_requests array (as
+      # Dependabot's same-repository runs do). Query the live PR by head
+      # branch and verify its repository, author, base and exact commit.
+      # Never check out or execute the PR's code in this job.
+      - name: Verify the live Dependabot PR
+        id: candidate
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const run = context.payload.workflow_run;
+            const repo = context.payload.repository;
+            if (run.head_repository?.id !== repo.id ||
+                !run.head_branch?.startsWith('dependabot/') ||
+                !/^[0-9a-f]{40}$/.test(run.head_sha ?? '')) {
+              core.notice('Not a same-repository Dependabot head.');
+              return;
+            }
+            const { data: prs } = await github.rest.pulls.list({
+              ...context.repo,
+              state: 'open',
+              base: 'main',
+              head: `${context.repo.owner}:${run.head_branch}`,
+            });
+            const matches = prs.filter(pr =>
+              pr.user?.login === 'dependabot[bot]' && pr.user.type === 'Bot' &&
+              pr.head.repo?.id === repo.id && pr.base.repo?.id === repo.id &&
+              pr.base.ref === 'main' && pr.head.ref === run.head_branch &&
+              pr.head.sha === run.head_sha && !pr.draft &&
+              Number.isSafeInteger(pr.number) && pr.number > 0
+            );
+            if (matches.length !== 1) {
+              core.notice('No unambiguous, current Dependabot PR; skipping.');
+              return;
+            }
+            core.setOutput('number', String(matches[0].number));
+            core.setOutput('sha', run.head_sha);
+
+      - name: Get an aletheia-works-bot token
+        if: steps.candidate.outputs.number != ''
+        id: app-token
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ vars.BOT_CLIENT_ID }}
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Enable squash auto-merge
+        if: steps.candidate.outputs.number != ''
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          PR_NUMBER: ${{ steps.candidate.outputs.number }}
+          HEAD_SHA: ${{ steps.candidate.outputs.sha }}
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3 4; do
+            if [ "$attempt" -gt 1 ]; then sleep 5; fi
+            if state=$(gh pr view "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --json state,headRefOid); then
+              if [ "$(jq -r .state <<< "$state")" != OPEN ] || [ "$(jq -r .headRefOid <<< "$state")" != "$HEAD_SHA" ]; then
+                echo "PR closed or moved; skipping stale auto-merge request."
+                exit 0
+              fi
+              if gh pr merge "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --auto --squash --match-head-commit "$HEAD_SHA"; then
+                exit 0
+              fi
+            fi
+          done
+          echo "::error::Could not enable Dependabot auto-merge after four attempts."
+          exit 1
+
+      - name: Report auto-merge failure on the PR
+        if: failure() && steps.candidate.outputs.number != ''
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          PR_NUMBER: ${{ steps.candidate.outputs.number }}
+          HEAD_SHA: ${{ steps.candidate.outputs.sha }}
+        with:
+          script: |
+            const number = Number(process.env.PR_NUMBER);
+            const { data: pr } = await github.rest.pulls.get({ ...context.repo, pull_number: number });
+            if (pr.state !== 'open' || pr.head.sha !== process.env.HEAD_SHA ||
+                pr.user?.login !== 'dependabot[bot]' || pr.user.type !== 'Bot' ||
+                pr.head.repo?.id !== context.payload.repository.id ||
+                pr.base.ref !== 'main' || pr.base.repo?.id !== context.payload.repository.id) return;
+            const url = [context.serverUrl, context.repo.owner, context.repo.repo, 'actions/runs', context.runId].join('/');
+            const body = 'Could not enable Dependabot auto-merge for ' + process.env.HEAD_SHA +
+              '. See [the failed run](' + url + ') and re-run its failed job after the cause is resolved.';
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              ...context.repo, issue_number: number, per_page: 100,
+            });
+            if (!comments.some(c => c.user?.login === 'github-actions[bot]' && c.body === body)) {
+              await github.rest.issues.createComment({ ...context.repo, issue_number: number, body });
+            }
+
+  apply:
+    name: Apply polyglot lint autofix
+    if: >-
+      github.repository == 'aletheia-works/vivarium' &&
+      github.ref == 'refs/heads/main' &&
+      github.event_name == 'workflow_run' &&
+      github.event.workflow_run.path == '.github/workflows/lint-autofix.yml' &&
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion == 'success'
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+      id-token: write
+    concurrency:
+      group: lint-autofix-apply-${{ github.event.workflow_run.head_repository.full_name }}-${{ github.event.workflow_run.head_branch }}
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      # The patch is untrusted input. Verify the live PR before downloading it;
+      # an empty workflow_run.pull_requests array is normal for forks.
+      - name: Verify the live autofix PR
+        id: candidate
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const run = context.payload.workflow_run;
+            const repo = context.payload.repository;
+            const head = run.head_repository;
+            if (run.repository?.id !== repo.id || !head?.id || !head.owner?.login || !run.head_branch ||
+                !/^[0-9a-f]{40}$/.test(run.head_sha ?? '')) {
+              core.notice('No verifiable PR head; skipping.');
+              return;
+            }
+            const { data: prs } = await github.rest.pulls.list({
+              ...context.repo,
+              state: 'open',
+              base: 'main',
+              head: `${head.owner.login}:${run.head_branch}`,
+            });
+            const matches = prs.filter(pr =>
+              pr.base.repo?.id === repo.id && pr.base.ref === 'main' &&
+              pr.head.repo?.id === head.id && pr.head.ref === run.head_branch &&
+              pr.head.sha === run.head_sha
+            );
+            if (matches.length !== 1) {
+              core.notice('No unique current autofix PR; skipping.');
+              return;
+            }
+            core.setOutput('number', String(matches[0].number));
+      - name: Download autofix patch
+        if: steps.candidate.outputs.number != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: lint-autofix-patch
+          path: ./autofix-in
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Inspect patch
+        if: steps.candidate.outputs.number != ''
+        id: patch
+        run: |
+          set -euo pipefail
+          patch=./autofix-in/autofix.patch
+          if [ ! -s "${patch}" ]; then
+            echo "No autofix changes to apply."
+            echo "apply=false" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+          # The PR's own mise.toml produced this patch, so it is untrusted.
+          fail() { echo "::error::Autofix patch rejected: $1"; exit 1; }
+          if grep -qE '^(index [0-9a-f]+\.\.[0-9a-f]+ (120000|160000)|new file mode|deleted file mode|old mode|new mode|rename from|rename to|copy from|copy to|similarity index|dissimilarity index|Binary files|GIT binary patch)' "${patch}"; then
+            fail "it creates, deletes, renames, copies or re-modes a file, edits a symlink or submodule, or is binary"
+          fi
+          allowed='\.(js|mjs|cjs|jsx|ts|mts|cts|tsx|json|jsonc|css|html|php|py|pyi|rs|toml|md)$'
+          check_path() {
+            case "$1" in
+              .github/workflows/* | ../* | */../* | */.. | /*) fail "path not allowed: $1" ;;
+            esac
+            [[ "$1" =~ ${allowed} ]] || fail "not a file type the fixers touch: $1"
+          }
+          echo "Patch touches:"
+          headers=0
+          in_header=false
+          while IFS= read -r line; do
+            case "${line}" in
+              'diff --git '*)
+                headers=$((headers + 1))
+                in_header=true
+                rest=${line#diff --git a/}
+                [ "${rest}" != "${line}" ] || fail "unexpected header: ${line}"
+                path=${rest:0:$(((${#rest} - 3) / 2))}
+                [ "${rest}" = "${path} b/${path}" ] || fail "header names two paths: ${line}"
+                check_path "${path}"
+                echo "  ${path}"
+                ;;
+              '@@'*) in_header=false ;;
+              '--- '* | '+++ '*)
+                if ${in_header}; then
+                  p=${line:4}
+                  case "${p}" in
+                    a/* | b/*) check_path "${p:2}" ;;
+                    *) fail "unexpected path line: ${line}" ;;
+                  esac
+                fi
+                ;;
+            esac
+          done <"${patch}"
+          [ "${headers}" -gt 0 ] || fail "no file headers"
+          echo "apply=true" >> "${GITHUB_OUTPUT}"
+
+      - name: Checkout PR head (read-only)
+        if: steps.patch.outputs.apply == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ github.event.workflow_run.head_repository.full_name }}
+          ref: ${{ github.event.workflow_run.head_sha }}
+          persist-credentials: false
+          allow-unsafe-pr-checkout: true
+          path: pr
+
+      # No PR code is executed. Apply the patch as data, and build the exact
+      # API request before obtaining write credentials.
+      - name: Prepare the signed commit request
+        if: steps.patch.outputs.apply == 'true'
+        id: prepare
+        working-directory: pr
+        env:
+          HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          HEADLINE: "style: polyglot lint autofix (biome/mago/ruff/tombi/rumdl/cargo-fmt)"
+        run: |
+          set -euo pipefail
+
+          git apply --index "${GITHUB_WORKSPACE}/autofix-in/autofix.patch"
+          echo '[]' > "${RUNNER_TEMP}/additions.json"
+          while IFS= read -r -d '' meta && IFS= read -r -d '' path; do
+            read -r old_mode new_mode _ _ status <<< "${meta#:}"
+            if [ "${status}" != M ] || [ "${old_mode}" != 100644 ] || [ "${new_mode}" != 100644 ]; then
+              echo "::error::${path}: ${status} to mode ${new_mode}; only edits of regular files can be committed."
+              exit 1
+            fi
+            case "$path" in
+              .github/workflows/* | ../* | */../* | */.. | /*)
+                echo "::error::Path outside autofix scope: $path"; exit 1 ;;
+            esac
+            [[ "$path" =~ \.(js|mjs|cjs|jsx|ts|mts|cts|tsx|json|jsonc|css|html|php|py|pyi|rs|toml|md)$ ]] || { echo "::error::Path outside autofix scope: $path"; exit 1; }
+            git show ":${path}" | base64 -w0 > "${RUNNER_TEMP}/blob"
+            jq -c --arg p "${path}" --rawfile c "${RUNNER_TEMP}/blob" '. + [{path: $p, contents: $c}]' \
+              "${RUNNER_TEMP}/additions.json" > "${RUNNER_TEMP}/next.json"
+            mv "${RUNNER_TEMP}/next.json" "${RUNNER_TEMP}/additions.json"
+          done < <(git diff --cached --no-renames --raw -z HEAD)
+
+          if [ "$(jq length "$RUNNER_TEMP/additions.json")" -eq 0 ]; then
+            echo "No changes to commit."
+            exit 0
+          fi
+
+          # shellcheck disable=SC2016
+          jq -n --arg repo "${HEAD_REPO}" --arg branch "${HEAD_BRANCH}" --arg head "${HEAD_SHA}" \
+            --arg headline "${HEADLINE}" --slurpfile additions "${RUNNER_TEMP}/additions.json" \
+            '{
+              query: "mutation($input: CreateCommitOnBranchInput!) { createCommitOnBranch(input: $input) { commit { oid } } }",
+              variables: {input: {
+                branch: {repositoryNameWithOwner: $repo, branchName: $branch},
+                expectedHeadOid: $head,
+                message: {headline: $headline},
+                fileChanges: {additions: $additions[0]}
+              }}
+            }' > "${RUNNER_TEMP}/commit.json"
+          echo 'ready=true' >> "$GITHUB_OUTPUT"
+
+      - name: Recheck the PR after preparing the patch
+        if: steps.prepare.outputs.ready == 'true'
+        id: current
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          PR_NUMBER: ${{ steps.candidate.outputs.number }}
+        with:
+          script: |
+            const run = context.payload.workflow_run;
+            const { data: pr } = await github.rest.pulls.get({
+              ...context.repo,
+              pull_number: Number(process.env.PR_NUMBER),
+            });
+            if (pr.state !== 'open' || pr.base.ref !== 'main' ||
+                pr.base.repo?.id !== context.payload.repository.id ||
+                pr.head.repo?.id !== run.head_repository.id ||
+                pr.head.ref !== run.head_branch || pr.head.sha !== run.head_sha) {
+              core.notice('PR closed or moved while preparing the patch; skipping.');
+              return;
+            }
+            core.setOutput('ready', 'true');
+
+      - name: Get an aletheia-works-bot token
+        if: steps.current.outputs.ready == 'true'
+        id: app-token
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ vars.BOT_CLIENT_ID }}
+          permission-contents: write
+
+      # GitHub signs the commit through its API. Only the prepared request is
+      # submitted with the app token; expectedHeadOid rejects a moving branch.
+      - name: Commit the fixes as aletheia-works-bot
+        if: steps.current.outputs.ready == 'true'
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          READ_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # Read the actual ref, not the potentially lagging PR object. Use
+          # the read token so a missing App grant is not mistaken for a
+          # deleted branch. The commit still has the atomic head guard.
+          # shellcheck disable=SC2016
+          branch_head() {
+            GH_TOKEN="$READ_TOKEN" gh api graphql \
+              -f query='query($owner:String!,$name:String!,$ref:String!){repository(owner:$owner,name:$name){ref(qualifiedName:$ref){target{oid}}}}' \
+              -f owner="${HEAD_REPO%/*}" -f name="${HEAD_REPO#*/}" -f ref="refs/heads/$HEAD_BRANCH" \
+              --jq 'if .data.repository == null then error("head repository unavailable") else .data.repository.ref.target.oid // "missing" end'
+          }
+          current=$(branch_head)
+          if [ "$current" != "$HEAD_SHA" ]; then
+            echo "Branch moved or was deleted; skipping stale patch."
+            exit 0
+          fi
+          if ! gh api graphql --input "${RUNNER_TEMP}/commit.json" --jq .data.createCommitOnBranch.commit.oid \
+            > "${RUNNER_TEMP}/commit.oid" 2> "${RUNNER_TEMP}/commit.err"; then
+            cat "${RUNNER_TEMP}/commit.err" >&2
+            if current=$(branch_head) && [ "$current" != "$HEAD_SHA" ]; then
+              # The mutation may have landed before its response was lost.
+              # Do not claim it was skipped or retry against a different head.
+              echo "::warning::Commit result uncertain: branch ref changed to $current after the failed response; the commit may have landed. Not retrying."
+              exit 0
+            fi
+            echo "::error::aletheia-works-bot could not commit to ${HEAD_REPO}:${HEAD_BRANCH}. For a pull request from a fork, enable \"Allow edits by maintainers\"; or run mise run lint:all:fix and push the fixes."
+            exit 1
+          fi
+          commit="$(cat "${RUNNER_TEMP}/commit.oid")"
+          echo "Committed ${commit} to ${HEAD_REPO}:${HEAD_BRANCH}."
+          if [ "$(gh api "repos/${HEAD_REPO}/commits/${commit}" --jq .commit.verification.verified)" != true ]; then
+            echo "::warning::${commit} is not marked verified."
+          fi

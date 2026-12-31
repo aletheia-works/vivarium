@@ -1,9 +1,7 @@
 name: upstream-bump
 
 on:
-  schedule:
-    - cron: '0 1 * * *'
-  workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
@@ -15,7 +13,7 @@ concurrency:
 jobs:
   recipes:
     name: list tracked pins
-    if: github.repository_owner == 'aletheia-works' && github.ref == 'refs/heads/main'
+    if: github.repository == 'aletheia-works/vivarium' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -44,6 +42,9 @@ jobs:
     name: bump ${{ matrix.slug }} ${{ matrix.kind }}
     needs: recipes
     if: needs.recipes.outputs.pins != '[]'
+    permissions:
+      contents: read
+      id-token: write
     runs-on: ubuntu-latest
     timeout-minutes: 10
     strategy:
@@ -54,15 +55,6 @@ jobs:
       SLUG: ${{ matrix.slug }}
       KIND: ${{ matrix.kind }}
     steps:
-      - name: Get an aletheia-works-bot token
-        id: app-token
-        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
-        with:
-          client-id: ${{ vars.BOT_CLIENT_ID }}
-          private-key: ${{ secrets.BOT_PRIVATE_KEY }}
-          permission-contents: write
-          permission-pull-requests: write
-
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -111,6 +103,15 @@ jobs:
             echo "- Fix the recipe on this branch; once the branch differs from what the bot last pushed, the nightly run leaves it alone."
           } > "${RUNNER_TEMP}/body.md"
           echo "changed=true" >> "${GITHUB_OUTPUT}"
+
+      - name: Get an aletheia-works-bot token
+        if: steps.bump.outputs.changed == 'true'
+        id: app-token
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ vars.BOT_CLIENT_ID }}
+          permission-contents: write
+          permission-pull-requests: write
 
       - name: Open or update the pull request
         if: steps.bump.outputs.changed == 'true'

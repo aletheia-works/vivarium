@@ -161,3 +161,56 @@ describe('repro-regression stages before Playwright (R-10)', () => {
     expect(text).toContain('browser: [chromium, firefox, webkit]');
   });
 });
+
+describe('Bot federation entrypoint', () => {
+  const { text, flow } = load('release.yml');
+  test('has only trusted events and no default write or token permissions', () => {
+    expect(Object.keys(flow.on).sort()).toEqual([
+      'push',
+      'schedule',
+      'workflow_dispatch',
+      'workflow_run',
+    ]);
+    expect(flow.permissions).toEqual({});
+    expect(text).not.toContain('BOT_PRIVATE_KEY');
+    expect(text).not.toContain('private-key:');
+    for (const job of Object.values(flow.jobs)) {
+      expect(JSON.stringify(job.permissions)).toContain('id-token');
+    }
+  });
+  test('keeps the original schedules and separate job-level release serialization', () => {
+    const schedules = flow.on.schedule as { cron: string }[];
+    expect(schedules.map((s) => s.cron)).toEqual([
+      '0 0 * * 1',
+      '23 0 * * 1',
+      '0 1 * * *',
+      '30 1 * * *',
+    ]);
+    expect(text).toContain('group: runtime-bump');
+    expect(text.match(/group: release-please/g)?.length).toBe(2);
+    for (const name of [
+      'upstream-bump.yml',
+      'retire-merged.yml',
+      'formicarium-bump.yml',
+      'fixed-guest-bump.yml',
+    ]) {
+      const called = load(name);
+      expect(Object.keys(called.flow.on)).toEqual(['workflow_call']);
+      expect(called.text).not.toContain('private-key:');
+    }
+  });
+  test('limits workflow_run to independently verified data and main-only operations', () => {
+    expect(text).toContain('Verify the live Dependabot PR');
+    expect(text).toContain('Verify the live autofix PR');
+    expect(text).toContain('Verify the completed publish run');
+    expect(text).toContain('expectedHeadOid');
+    expect(text).toContain('permission-contents: write');
+    const signal = load('dependabot-auto-merge.yml');
+    expect(signal.flow.permissions).toEqual({});
+    expect(signal.text).not.toContain('create-github-app-token@');
+    // PR regression workflow no longer has a privileged runtime-bump job.
+    expect(load('repro-regression.yml').text).not.toContain(
+      'create-github-app-token@',
+    );
+  });
+});
