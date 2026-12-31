@@ -174,9 +174,14 @@ describe('Bot federation entrypoint', () => {
     expect(flow.permissions).toEqual({});
     expect(text).not.toContain('BOT_PRIVATE_KEY');
     expect(text).not.toContain('private-key:');
-    for (const job of Object.values(flow.jobs)) {
-      expect(JSON.stringify(job.permissions)).toContain('id-token');
+    for (const [id, job] of Object.entries(flow.jobs)) {
+      if (id === 'validate-fixed-guest-bump') {
+        expect(job.permissions).toEqual({});
+      } else {
+        expect(JSON.stringify(job.permissions)).toContain('id-token');
+      }
     }
+    expect(text).toContain('needs: validate-fixed-guest-bump');
   });
   test('keeps the original schedules and separate job-level release serialization', () => {
     const schedules = flow.on.schedule as { cron: string }[];

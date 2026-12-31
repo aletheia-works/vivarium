@@ -172,39 +172,56 @@ def check(repo, now, call=gh):
     return lines
 
 
-def report(repo, title, lines, run_url, call=gh):
+def report(repo, title, lines, run_url, call=gh, *, observed=None, recovery="Ran cleanly again"):
     def issue(verb, *args):
         return call("issue", verb, *args, "--repo", repo)
 
-    fields = "number,title,author"
-    listed = json.loads(issue("list", "--state=open", f"--label={LABELS[-1]}", f"--json={fields}"))
-    numbers = sorted(
-        i["number"] for i in listed if i["title"] == title and i["author"]["login"] == BOT
+    fields = "number,title,author" + (",createdAt" if observed else "")
+    listed = json.loads(
+        issue("list", "--state=open", "--limit=1000", f"--label={LABELS[-1]}", f"--json={fields}")
     )
-    if not lines:
-        for number in numbers:
-            issue(
-                "close",
-                str(number),
-                "--reason=completed",
-                f"--comment=Ran cleanly again: {run_url}",
-            )
-        return
-    if not numbers:
+    matches = sorted(
+        (i for i in listed if i["title"] == title and i["author"]["login"] == BOT),
+        key=lambda i: i["number"],
+    )
+    marker = f"<!-- schedule-watch-observed: {observed.isoformat()} -->\n" if observed else ""
+    if lines and not matches:
         labels = [f"--label={label}" for label in LABELS]
-        body = f"Found by {run_url}:\n\n" + "\n".join(lines) + "\n"
+        body = f"Found by {run_url}:\n\n" + "\n".join(lines) + "\n" + marker
         issue("create", f"--title={title}", f"--body={body}", *labels)
         return
-    for number in numbers:
+    for item in matches:
+        number = item["number"]
+        if not lines and observed is None:
+            issue("close", str(number), "--reason=completed", f"--comment={recovery}: {run_url}")
+            continue
         view = json.loads(issue("view", str(number), "--json=body,comments"))
-        seen = {
-            line
-            for text in [view["body"], *(c["body"] for c in view["comments"])]
-            for line in text.splitlines()
-        }
+        texts = [view["body"], *(c["body"] for c in view["comments"])]
+        if observed is not None:
+            # Compare when the affected work actually ran, not when its
+            # parent finished or this reporter happened to be scheduled.
+            times = [
+                parse_time(value)
+                for text in [
+                    view["body"],
+                    *(
+                        c["body"]
+                        for c in view["comments"]
+                        if c.get("author", {}).get("login") == BOT
+                    ),
+                ]
+                for value in re.findall(r"<!-- schedule-watch-observed: ([0-9T:+.Z-]+) -->", text)
+            ]
+            last = max(times, default=parse_time(item["createdAt"]))
+            if observed <= last:
+                continue
+        if not lines:
+            issue("close", str(number), "--reason=completed", f"--comment={recovery}: {run_url}")
+            continue
+        seen = {line for text in texts for line in text.splitlines()}
         new = [line for line in lines if line not in seen]
-        if new:
-            body = f"Found by {run_url}:\n\n" + "\n".join(new) + "\n"
+        if new or marker:
+            body = f"Found by {run_url}:\n\n" + "\n".join(new or lines) + "\n" + marker
             issue("comment", str(number), f"--body={body}")
 
 
@@ -224,34 +241,71 @@ RELEASE_OPERATIONS = {
 }
 
 
-def release_reports(jobs, run_url):
+# PR-specific actions and acceptance must only recover when that exact run
+# is retried, not when an unrelated PR/build succeeds or is a no-op.
+RUN_SCOPED = {"Dependabot auto-merge", "lint-autofix", "fixed-guest-accept"}
+
+
+def operation_title(name, title, run_id):
+    if name in RUN_SCOPED:
+        return f"{name} (run {run_id})"
+    if name == "fixed-guest-bump":
+        match = re.fullmatch(
+            r"Release manual fixed-guest-bump (baseline|fix) in (src/layer1_wasm/[A-Za-z0-9_./-]+/recipe[.]json)",
+            title,
+        )
+        if match and ".." not in match[2]:
+            return f"bump {match[1]} in {match[2]}"
+        return f"fixed-guest-bump invalid input (run {run_id})"
+    if name == "Release (unmapped job)":
+        return f"{name} (run {run_id})"
+    return name
+
+
+def release_reports(jobs, run_url, title, run_id, conclusion, started):
     grouped = {}
     for job in jobs:
-        conclusion = job["conclusion"]
-        if conclusion == "skipped":
+        result = job["conclusion"]
+        if result == "skipped":
             continue
-        name = job["name"]
-        operation = RELEASE_OPERATIONS.get(name.split(" / ", 1)[0])
-        if operation is None:
-            # Unexpected new job names must not silently lose failure reports.
-            operation = "Release (unmapped job)"
         if (
-            conclusion == "success"
-            and operation == "Dependabot auto-merge"
+            result == "cancelled"
+            and conclusion != "timed_out"
             and not any(
-                step["name"] == "Enable squash auto-merge" and step["conclusion"] == "success"
+                step.get("started_at") and step.get("conclusion") != "skipped"
                 for step in job.get("steps", [])
             )
         ):
-            # An unrelated or stale signal did not attempt auto-merge.
+            # A pending job superseded by a new run never executed.
             continue
-        failures = grouped.setdefault(operation, [])
-        if conclusion != "success":
-            failures.append(f"- `{name}` {conclusion}: {job.get('html_url') or run_url}")
-    return grouped
+        name = job["name"]
+        if name == "Validate fixed guest bump":
+            if result == "success":
+                continue
+            operation = "fixed-guest-bump"
+        else:
+            operation = RELEASE_OPERATIONS.get(name.split(" / ", 1)[0], "Release (unmapped job)")
+        key = operation_title(operation, title, run_id)
+        grouped.setdefault(key, []).append(job)
+    reports = {}
+    for key, active in grouped.items():
+        failed = [job for job in active if job["conclusion"] != "success"]
+        lines = [
+            f"- `{job['name']}` {job['conclusion']}: {job.get('html_url') or run_url}"
+            for job in failed
+        ]
+        # A delayed parent completion cannot close a newer failure. Use
+        # the failed jobs' completion time, or the successful jobs' start.
+        stamp = (
+            max(parse_time(job.get("completed_at") or started) for job in failed)
+            if failed
+            else min(parse_time(job.get("started_at") or started) for job in active)
+        )
+        reports[key] = (lines, stamp)
+    return reports
 
 
-def report_run(repo, path, conclusion, run_id, attempt, run_url, call=gh):
+def report_run(repo, path, conclusion, run_id, attempt, run_url, title, started, call=gh):
     if path == ".github/workflows/release.yml":
         pages = json.loads(
             call(
@@ -262,20 +316,43 @@ def report_run(repo, path, conclusion, run_id, attempt, run_url, call=gh):
             )
         )
         jobs = [job for page in pages for job in page["jobs"]]
-        for operation, failures in release_reports(jobs, run_url).items():
-            report(repo, f"{operation} failed on schedule", failures, run_url, call)
+        reports = release_reports(jobs, run_url, title, run_id, conclusion, started)
         if not jobs and conclusion in {"failure", "timed_out"}:
-            report(
-                repo, "Release failed on schedule", [f"- {conclusion}: {run_url}"], run_url, call
+            reports[f"Release startup (run {run_id})"] = (
+                [f"- {conclusion}: {run_url}"],
+                parse_time(started),
             )
-        # Skipped signals must not close unrelated operation failures.
+        errors = []
+        for operation, (failures, stamp) in reports.items():
+            try:
+                recovery = (
+                    "Retry completed (the original request may no longer apply)"
+                    if operation.endswith(f"(run {run_id})")
+                    else "Ran cleanly again"
+                )
+                report(
+                    repo,
+                    f"{operation} failed on schedule",
+                    failures,
+                    run_url,
+                    call,
+                    observed=stamp,
+                    recovery=recovery,
+                )
+            except (subprocess.CalledProcessError, ValueError, KeyError) as exc:
+                errors.append(operation)
+                print(f"Could not report {operation}: {type(exc).__name__}", file=sys.stderr)
+        if errors:
+            raise RuntimeError("Failed to report: " + ", ".join(errors))
         return
-    # API name can contain run-name rather than the stable workflow name.
     name = Path(path).stem
     if conclusion not in {"success", "failure", "timed_out"}:
         return
+    # Preserve the previous target-specific run names for manual builds.
+    if name in {"fixed-guest-build", "fixed-guest-release", "fixed-guest-bump"}:
+        name = title or f"{name} (run {run_id})"
     lines = [] if conclusion == "success" else [f"- `{name}` {conclusion}: {run_url}"]
-    report(repo, f"{name} failed on schedule", lines, run_url, call)
+    report(repo, f"{name} failed on schedule", lines, run_url, call, observed=parse_time(started))
 
 
 class FakeGh:
@@ -353,7 +430,14 @@ def self_test():
         return call
 
     assert (
-        release_problems("api", [cron_a, cron_b], active, t, release_history([ran_a, ran_b])) == []
+        release_problems(
+            "api",
+            [cron_a, cron_b],
+            active,
+            t.replace(microsecond=1),
+            release_history([ran_a, ran_b]),
+        )
+        == []
     )
     missing = release_problems("api", [cron_a, cron_b], active, t, release_history([ran_a]))
     assert len(missing) == 1 and cron_b in missing[0], missing
@@ -377,55 +461,71 @@ def self_test():
         release_history([], [prior, migrated, later]),
     )
 
+    stamp = t.isoformat()
+    earlier = (t - timedelta(hours=1)).isoformat()
     jobs = [
         {"name": "retire-merged / list tracked pull requests", "conclusion": "success"},
         {"name": "retire-merged / retire jj", "conclusion": "failure", "html_url": "job"},
-        {"name": "formicarium-bump / bump the formicarium pin", "conclusion": "success"},
-        {"name": "Enable Dependabot auto-merge", "conclusion": "cancelled"},
+        {
+            "name": "formicarium-bump / bump the formicarium pin",
+            "conclusion": "success",
+            "started_at": earlier,
+        },
+        {
+            "name": "Enable Dependabot auto-merge",
+            "conclusion": "cancelled",
+            "steps": [{"started_at": earlier, "conclusion": "cancelled"}],
+        },
         {"name": "Accept fixed guest release", "conclusion": "skipped"},
+        {"name": "Update release PR or create release", "conclusion": "cancelled", "steps": []},
     ]
-    assert release_reports(jobs, "run") == {
-        "retire-merged": ["- `retire-merged / retire jj` failure: job"],
-        "formicarium-bump": [],
-        "Dependabot auto-merge": ["- `Enable Dependabot auto-merge` cancelled: run"],
-    }
-    assert release_reports(
-        [{"name": "Accept fixed guest release", "conclusion": "success"}], "run"
-    ) == {"fixed-guest-accept": []}
-    assert (
-        release_reports([{"name": "Enable Dependabot auto-merge", "conclusion": "skipped"}], "run")
-        == {}
-    )
-    assert release_reports(
-        [{"name": "upstream-bump / bump tool baseline", "conclusion": "success"}], "run"
-    ) == {"upstream-bump": []}
-    assert release_reports(
-        [{"name": "Accept fixed guest release", "conclusion": "failure"}], "run"
-    ) == {"fixed-guest-accept": ["- `Accept fixed guest release` failure: run"]}
 
+    def reports(rows, run_id=12, title="Release schedule 30 1 * * *", conclusion="failure"):
+        return release_reports(rows, "run", title, run_id, conclusion, stamp)
+
+    assert reports(jobs) == {
+        "retire-merged": (["- `retire-merged / retire jj` failure: job"], t),
+        "formicarium-bump": ([], parse_time(earlier)),
+        "Dependabot auto-merge (run 12)": (["- `Enable Dependabot auto-merge` cancelled: run"], t),
+    }
+    for name, operation in [
+        ("Accept fixed guest release", "fixed-guest-accept"),
+        ("Enable Dependabot auto-merge", "Dependabot auto-merge"),
+        ("Apply polyglot lint autofix", "lint-autofix"),
+    ]:
+        failed = reports([{"name": name, "conclusion": "failure"}])
+        other = reports([{"name": name, "conclusion": "success"}], run_id=13)
+        assert set(failed).isdisjoint(other)
+        assert reports([{"name": name, "conclusion": "success"}]) == {
+            f"{operation} (run 12)": ([], t)
+        }
+    bump = [{"name": "fixed-guest-bump / bump baseline", "conclusion": "success"}]
+    assert set(
+        reports(
+            bump, title="Release manual fixed-guest-bump baseline in src/layer1_wasm/jj/recipe.json"
+        )
+    ) == {"bump baseline in src/layer1_wasm/jj/recipe.json"}
+    assert set(
+        reports(
+            bump, title="Release manual fixed-guest-bump baseline in src/layer1_wasm/rg/recipe.json"
+        )
+    ) == {"bump baseline in src/layer1_wasm/rg/recipe.json"}
     assert (
-        release_reports(
+        reports(
             [
                 {
-                    "name": "Enable Dependabot auto-merge",
-                    "conclusion": "success",
-                    "steps": [{"name": "Enable squash auto-merge", "conclusion": "skipped"}],
+                    "name": "Update release PR or create release",
+                    "conclusion": "cancelled",
+                    "steps": [],
                 }
-            ],
-            "run",
+            ]
         )
         == {}
     )
-    assert release_reports(
-        [
-            {
-                "name": "Enable Dependabot auto-merge",
-                "conclusion": "success",
-                "steps": [{"name": "Enable squash auto-merge", "conclusion": "success"}],
-            }
-        ],
-        "run",
-    ) == {"Dependabot auto-merge": []}
+    assert reports(
+        [{"name": "Update release PR or create release", "conclusion": "cancelled", "steps": []}],
+        conclusion="timed_out",
+    )
 
     class RunGh(FakeGh):
         def __call__(self, *args):
@@ -434,24 +534,50 @@ def self_test():
                 return json.dumps([{"jobs": jobs[:3]}, {"jobs": jobs[3:]}])
             return super().__call__(*args)
 
-    fake = RunGh(
-        [
-            {
-                "number": 17,
-                "title": "formicarium-bump failed on schedule",
-                "author": {"login": BOT},
-            },
-            {
-                "number": 18,
-                "title": "fixed-guest-accept failed on schedule",
-                "author": {"login": BOT},
-            },
-        ]
+    old = {
+        "number": 17,
+        "title": "formicarium-bump failed on schedule",
+        "author": {"login": BOT},
+        "createdAt": earlier,
+    }
+    other = {
+        "number": 18,
+        "title": "fixed-guest-accept (run 13) failed on schedule",
+        "author": {"login": BOT},
+        "createdAt": earlier,
+    }
+    # A newer failure was reported before the older formicarium job's parent completed.
+    view = {17: {"body": f"<!-- schedule-watch-observed: {stamp} -->", "comments": []}}
+    fake = RunGh([old, other], view)
+    report_run(
+        "o/r", ".github/workflows/release.yml", "failure", 12, 2, "run", "title", stamp, fake
     )
-    report_run("o/r", ".github/workflows/release.yml", "failure", 12, 2, "run", fake)
-    assert fake.verbs() == ["create", "close", "create"], fake.calls
-    assert any(c[1:3] == ("close", "17") for c in fake.calls)
-    assert not any(c[1:3] == ("close", "18") for c in fake.calls)
+    assert fake.verbs() == ["create", "view", "create"], fake.calls
+    assert not any(c[1] == "close" for c in fake.calls)
+
+    fake = RunGh([old, other], {17: {"body": "", "comments": []}})
+    newer = (t + timedelta(hours=1)).isoformat()
+    report("o/r", old["title"], [], "run", fake, observed=parse_time(newer))
+    assert fake.verbs() == ["view", "close"], fake.calls
+
+    class FailingGh(RunGh):
+        def __call__(self, *args):
+            if args[:2] == ("issue", "create") and any(
+                "retire-merged failed" in arg for arg in args
+            ):
+                raise subprocess.CalledProcessError(1, args)
+            return super().__call__(*args)
+
+    fake = FailingGh()
+    try:
+        report_run(
+            "o/r", ".github/workflows/release.yml", "failure", 12, 2, "run", "title", stamp, fake
+        )
+    except RuntimeError as exc:
+        assert "retire-merged" in str(exc)
+    else:
+        raise AssertionError("Reporter failure must fail the job")
+    assert any("Dependabot auto-merge (run 12) failed" in arg for c in fake.calls for arg in c)
 
     title = "Scheduled workflows did not run"
     mine = {"number": 7, "title": title, "author": {"login": BOT}}
@@ -486,6 +612,8 @@ def main():
     run.add_argument("--repo", required=True)
     run.add_argument("--path", required=True)
     run.add_argument("--conclusion", required=True)
+    run.add_argument("--title", required=True)
+    run.add_argument("--started", required=True)
     run.add_argument("--run-id", type=int, required=True)
     run.add_argument("--attempt", type=int, required=True)
     run.add_argument("--run-url", required=True)
@@ -496,7 +624,16 @@ def main():
         for line in check(args.repo, datetime.now(UTC)):
             print(line)
     elif args.command == "report-run":
-        report_run(args.repo, args.path, args.conclusion, args.run_id, args.attempt, args.run_url)
+        report_run(
+            args.repo,
+            args.path,
+            args.conclusion,
+            args.run_id,
+            args.attempt,
+            args.run_url,
+            args.title,
+            args.started,
+        )
     elif args.command == "report":
         lines = [line for line in sys.stdin.read().splitlines() if line.strip()]
         report(args.repo, args.title, lines, args.run_url)

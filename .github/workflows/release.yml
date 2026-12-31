@@ -246,7 +246,33 @@ jobs:
       id-token: write
     uses: ./.github/workflows/formicarium-bump.yml
 
+  validate-fixed-guest-bump:
+    name: Validate fixed guest bump
+    if: >-
+      github.repository == 'aletheia-works/vivarium' &&
+      github.ref == 'refs/heads/main' &&
+      github.event_name == 'workflow_dispatch' && inputs.operation == 'fixed-guest-bump'
+    permissions: {}
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    env:
+      RECIPE: ${{ inputs.recipe }}
+      ROLE: ${{ inputs.role }}
+    steps:
+      - name: Refuse invalid input before the bump queue
+        run: |
+          set -euo pipefail
+          case "$RECIPE" in
+            *..*) exit 1 ;;
+          esac
+          [[ "$RECIPE" =~ ^src/layer1_wasm/[A-Za-z0-9_./-]+/recipe[.]json$ ]] || exit 1
+          case "$ROLE" in
+            baseline|fix) ;;
+            *) echo "role must be baseline or fix" >&2; exit 1 ;;
+          esac
+
   fixed-guest-bump:
+    needs: validate-fixed-guest-bump
     if: >-
       github.repository == 'aletheia-works/vivarium' &&
       github.ref == 'refs/heads/main' &&
