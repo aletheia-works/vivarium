@@ -26,6 +26,16 @@ RULES = (
             ".github/actions/",
         ),
     ),
+    ({"builder", "docs"}, (".github/workflows/fixed-guest-bump.yml",)),
+    (
+        {"docs"},
+        (
+            ".github/workflows/upstream-bump.yml",
+            ".github/workflows/retire-merged.yml",
+            ".github/workflows/formicarium-bump.yml",
+            ".github/workflows/dependabot-auto-merge.yml",
+        ),
+    ),
     (
         {"builder"},
         (
@@ -34,7 +44,6 @@ RULES = (
             "tools/fixed-guest-builder/README.md",
             ".github/workflows/test-fixed-guest-builder.yml",
             ".github/workflows/fixed-guest-build.yml",
-            ".github/workflows/fixed-guest-bump.yml",
             ".github/workflows/fixed-guest-release.yml",
             ".github/workflows/fixed-guest-prune.yml",
             ".github/workflows/fixed-guest-watch.yml",
@@ -155,6 +164,11 @@ def self_test():
         "tools/fixed-guest-builder/tests/key.test.ts": {"builder"},
         "tools/fixed-guest-builder/bunfig.toml": {"builder"},
         ".github/workflows/fixed-guest-release.yml": {"builder"},
+        ".github/workflows/fixed-guest-bump.yml": {"builder", "docs"},
+        ".github/workflows/upstream-bump.yml": {"docs"},
+        ".github/workflows/retire-merged.yml": {"docs"},
+        ".github/workflows/formicarium-bump.yml": {"docs"},
+        ".github/workflows/dependabot-auto-merge.yml": {"docs"},
         ".github/workflows/release.yml": {"builder", "docs", "repro"},
         ".github/workflows/fixed-guest-prune.yml": {"builder"},
         ".github/workflows/fixed-guest-watch.yml": {"builder"},

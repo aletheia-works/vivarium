@@ -46,11 +46,10 @@ jobs:
       github.event_name == 'workflow_run' &&
       github.event.workflow_run.head_repository.full_name == github.repository &&
       github.event.workflow_run.head_branch == 'main' &&
-      (contains(fromJSON('["schedule", "workflow_dispatch"]'), github.event.workflow_run.event) ||
-       (github.event.workflow_run.path == '.github/workflows/release.yml' &&
-        github.event.workflow_run.event == 'workflow_run' &&
-        contains(fromJSON('["Release after fixed-guest-build", "Release after fixed-guest-release", "Release after repro-regression"]'), github.event.workflow_run.display_title))) &&
-      contains(fromJSON('["success", "failure"]'), github.event.workflow_run.conclusion)
+      ((github.event.workflow_run.path == '.github/workflows/release.yml' &&
+        contains(fromJSON('["push", "schedule", "workflow_dispatch", "workflow_run"]'), github.event.workflow_run.event)) ||
+       contains(fromJSON('["schedule", "workflow_dispatch"]'), github.event.workflow_run.event)) &&
+      contains(fromJSON('["success", "failure", "timed_out", "cancelled"]'), github.event.workflow_run.conclusion)
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -59,10 +58,10 @@ jobs:
       actions: read
     env:
       GH_TOKEN: ${{ github.token }}
-      NAME: ${{ github.event.workflow_run.path == '.github/workflows/release.yml' && github.event.workflow_run.display_title || github.event.workflow_run.name }}
+      SOURCE_PATH: ${{ github.event.workflow_run.path }}
       CONCLUSION: ${{ github.event.workflow_run.conclusion }}
-      SOURCE_EVENT: ${{ github.event.workflow_run.event }}
       SOURCE_RUN: ${{ github.event.workflow_run.id }}
+      SOURCE_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
       RUN_URL: ${{ github.event.workflow_run.html_url }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -72,19 +71,6 @@ jobs:
       - name: Open, comment on or close the Issue
         run: |
           set -euo pipefail
-          # A workflow_run may only be a signal that routed to no jobs.
-          # Do not close a real prior failure with a successful no-op run.
-          if [ "$SOURCE_EVENT" = workflow_run ]; then
-            active=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN/jobs?per_page=100" --jq '.jobs[] | select(.conclusion != "skipped") | .id')
-            if [ -z "$active" ]; then
-              echo "No routed job ran; leaving previous reports alone."
-              exit 0
-            fi
-          fi
-          if [ "$CONCLUSION" = failure ]; then
-            echo "- \`$NAME\` failed: $RUN_URL" > "$RUNNER_TEMP/problems"
-          else
-            : > "$RUNNER_TEMP/problems"
-          fi
-          python3 scripts/schedule-watch.py report --repo "$GITHUB_REPOSITORY" \
-            --title "$NAME failed on schedule" --run-url "$RUN_URL" < "$RUNNER_TEMP/problems"
+          python3 scripts/schedule-watch.py report-run --repo "$GITHUB_REPOSITORY" \
+            --path "$SOURCE_PATH" --conclusion "$CONCLUSION" \
+            --run-id "$SOURCE_RUN" --attempt "$SOURCE_ATTEMPT" --run-url "$RUN_URL"

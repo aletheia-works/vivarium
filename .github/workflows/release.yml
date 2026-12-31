@@ -5,8 +5,9 @@ name: Release
 run-name: >-
   ${{
   github.event_name == 'schedule' && format('Release schedule {0}', github.event.schedule)
+  || github.event_name == 'workflow_dispatch' && inputs.operation == 'fixed-guest-bump' && format('Release manual fixed-guest-bump {0} in {1}', inputs.role, inputs.recipe)
   || github.event_name == 'workflow_dispatch' && format('Release manual {0}', inputs.operation)
-  || github.event_name == 'workflow_run' && format('Release after {0}', github.event.workflow_run.name)
+  || github.event_name == 'workflow_run' && format('Release after {0}', github.event.workflow_run.path)
   || 'Release on main' }}
 
 on:
@@ -37,8 +38,8 @@ on:
       role:
         description: Guest role for fixed-guest-bump only
         type: choice
-        default: baseline
-        options: [baseline, fix]
+        default: select-role
+        options: [select-role, baseline, fix]
   workflow_run:
     workflows: ['Terraform Apply', Dependabot auto-merge, Polyglot lint autofix, repro-regression, fixed-guest-build, fixed-guest-release]
     types: [completed]

@@ -1,7 +1,5 @@
 name: fixed-guest-bump
 
-run-name: bump ${{ inputs.role }} in ${{ inputs.recipe }}
-
 on:
   workflow_call:
     inputs:

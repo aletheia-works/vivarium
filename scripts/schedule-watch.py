@@ -104,7 +104,7 @@ def release_runs(call, api, event, start):
             "-f",
             f"event={event}",
             "-f",
-            f"created=>={start.isoformat()}",
+            f"created=>={start.replace(microsecond=0).isoformat()}",
             "-F",
             "per_page=100",
         )
@@ -208,6 +208,76 @@ def report(repo, title, lines, run_url, call=gh):
             issue("comment", str(number), f"--body={body}")
 
 
+# Stable operation identity, independent of the triggering cron or run title.
+# Keep the old workflow names for migrated operations so their Issues recover.
+RELEASE_OPERATIONS = {
+    "Update release PR or create release": "Release",
+    "Enable release PR auto-merge": "Merge release PR",
+    "bump Layer 1 runtimes": "runtime-bump",
+    "upstream-bump": "upstream-bump",
+    "retire-merged": "retire-merged",
+    "formicarium-bump": "formicarium-bump",
+    "fixed-guest-bump": "fixed-guest-bump",
+    "Accept fixed guest release": "fixed-guest-accept",
+    "Enable Dependabot auto-merge": "Dependabot auto-merge",
+    "Apply polyglot lint autofix": "lint-autofix",
+}
+
+
+def release_reports(jobs, run_url):
+    grouped = {}
+    for job in jobs:
+        conclusion = job["conclusion"]
+        if conclusion == "skipped":
+            continue
+        name = job["name"]
+        operation = RELEASE_OPERATIONS.get(name.split(" / ", 1)[0])
+        if operation is None:
+            # Unexpected new job names must not silently lose failure reports.
+            operation = "Release (unmapped job)"
+        if (
+            conclusion == "success"
+            and operation == "Dependabot auto-merge"
+            and not any(
+                step["name"] == "Enable squash auto-merge" and step["conclusion"] == "success"
+                for step in job.get("steps", [])
+            )
+        ):
+            # An unrelated or stale signal did not attempt auto-merge.
+            continue
+        failures = grouped.setdefault(operation, [])
+        if conclusion != "success":
+            failures.append(f"- `{name}` {conclusion}: {job.get('html_url') or run_url}")
+    return grouped
+
+
+def report_run(repo, path, conclusion, run_id, attempt, run_url, call=gh):
+    if path == ".github/workflows/release.yml":
+        pages = json.loads(
+            call(
+                "api",
+                "--paginate",
+                "--slurp",
+                f"repos/{repo}/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100",
+            )
+        )
+        jobs = [job for page in pages for job in page["jobs"]]
+        for operation, failures in release_reports(jobs, run_url).items():
+            report(repo, f"{operation} failed on schedule", failures, run_url, call)
+        if not jobs and conclusion in {"failure", "timed_out"}:
+            report(
+                repo, "Release failed on schedule", [f"- {conclusion}: {run_url}"], run_url, call
+            )
+        # Skipped signals must not close unrelated operation failures.
+        return
+    # API name can contain run-name rather than the stable workflow name.
+    name = Path(path).stem
+    if conclusion not in {"success", "failure", "timed_out"}:
+        return
+    lines = [] if conclusion == "success" else [f"- `{name}` {conclusion}: {run_url}"]
+    report(repo, f"{name} failed on schedule", lines, run_url, call)
+
+
 class FakeGh:
     def __init__(self, issues=(), views=None):
         self.issues = list(issues)
@@ -272,6 +342,11 @@ def self_test():
     def release_history(scheduled, pushes=()):
         def call(*args):
             assert "--paginate" in args and "--slurp" in args
+            assert all(
+                "." not in arg.split(">=", 1)[1]
+                for arg in args
+                if arg.startswith("created>=") or arg.startswith("created=>=")
+            )
             rows = scheduled if "event=schedule" in args else pushes
             return json.dumps([{"workflow_runs": rows[:1]}, {"workflow_runs": rows[1:]}])
 
@@ -302,6 +377,82 @@ def self_test():
         release_history([], [prior, migrated, later]),
     )
 
+    jobs = [
+        {"name": "retire-merged / list tracked pull requests", "conclusion": "success"},
+        {"name": "retire-merged / retire jj", "conclusion": "failure", "html_url": "job"},
+        {"name": "formicarium-bump / bump the formicarium pin", "conclusion": "success"},
+        {"name": "Enable Dependabot auto-merge", "conclusion": "cancelled"},
+        {"name": "Accept fixed guest release", "conclusion": "skipped"},
+    ]
+    assert release_reports(jobs, "run") == {
+        "retire-merged": ["- `retire-merged / retire jj` failure: job"],
+        "formicarium-bump": [],
+        "Dependabot auto-merge": ["- `Enable Dependabot auto-merge` cancelled: run"],
+    }
+    assert release_reports(
+        [{"name": "Accept fixed guest release", "conclusion": "success"}], "run"
+    ) == {"fixed-guest-accept": []}
+    assert (
+        release_reports([{"name": "Enable Dependabot auto-merge", "conclusion": "skipped"}], "run")
+        == {}
+    )
+    assert release_reports(
+        [{"name": "upstream-bump / bump tool baseline", "conclusion": "success"}], "run"
+    ) == {"upstream-bump": []}
+    assert release_reports(
+        [{"name": "Accept fixed guest release", "conclusion": "failure"}], "run"
+    ) == {"fixed-guest-accept": ["- `Accept fixed guest release` failure: run"]}
+
+    assert (
+        release_reports(
+            [
+                {
+                    "name": "Enable Dependabot auto-merge",
+                    "conclusion": "success",
+                    "steps": [{"name": "Enable squash auto-merge", "conclusion": "skipped"}],
+                }
+            ],
+            "run",
+        )
+        == {}
+    )
+    assert release_reports(
+        [
+            {
+                "name": "Enable Dependabot auto-merge",
+                "conclusion": "success",
+                "steps": [{"name": "Enable squash auto-merge", "conclusion": "success"}],
+            }
+        ],
+        "run",
+    ) == {"Dependabot auto-merge": []}
+
+    class RunGh(FakeGh):
+        def __call__(self, *args):
+            if args[0] == "api":
+                assert args[-1] == "repos/o/r/actions/runs/12/attempts/2/jobs?per_page=100"
+                return json.dumps([{"jobs": jobs[:3]}, {"jobs": jobs[3:]}])
+            return super().__call__(*args)
+
+    fake = RunGh(
+        [
+            {
+                "number": 17,
+                "title": "formicarium-bump failed on schedule",
+                "author": {"login": BOT},
+            },
+            {
+                "number": 18,
+                "title": "fixed-guest-accept failed on schedule",
+                "author": {"login": BOT},
+            },
+        ]
+    )
+    report_run("o/r", ".github/workflows/release.yml", "failure", 12, 2, "run", fake)
+    assert fake.verbs() == ["create", "close", "create"], fake.calls
+    assert any(c[1:3] == ("close", "17") for c in fake.calls)
+    assert not any(c[1:3] == ("close", "18") for c in fake.calls)
+
     title = "Scheduled workflows did not run"
     mine = {"number": 7, "title": title, "author": {"login": BOT}}
     other = {"number": 8, "title": title, "author": {"login": "someone"}}
@@ -331,12 +482,21 @@ def main():
     issue.add_argument("--repo", required=True)
     issue.add_argument("--title", required=True)
     issue.add_argument("--run-url", required=True)
+    run = sub.add_parser("report-run", help="report each completed operation")
+    run.add_argument("--repo", required=True)
+    run.add_argument("--path", required=True)
+    run.add_argument("--conclusion", required=True)
+    run.add_argument("--run-id", type=int, required=True)
+    run.add_argument("--attempt", type=int, required=True)
+    run.add_argument("--run-url", required=True)
     args = parser.parse_args()
     if args.self_test:
         self_test()
     elif args.command == "check":
         for line in check(args.repo, datetime.now(UTC)):
             print(line)
+    elif args.command == "report-run":
+        report_run(args.repo, args.path, args.conclusion, args.run_id, args.attempt, args.run_url)
     elif args.command == "report":
         lines = [line for line in sys.stdin.read().splitlines() if line.strip()]
         report(args.repo, args.title, lines, args.run_url)

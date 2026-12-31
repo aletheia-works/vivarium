@@ -235,6 +235,25 @@ describe('builder workflows', () => {
     expect(accept?.if).toContain(
       "github.event.workflow_run.conclusion == 'success'",
     );
+    for (const guard of [
+      "github.repository == 'aletheia-works/vivarium'",
+      "github.ref == 'refs/heads/main'",
+      "github.event_name == 'workflow_run'",
+      "github.event.workflow_run.event == 'workflow_dispatch'",
+      "github.event.workflow_run.head_branch == 'main'",
+      'github.event.workflow_run.head_repository.full_name == github.repository',
+      '.github/workflows/fixed-guest-build.yml',
+      '.github/workflows/fixed-guest-release.yml',
+    ])
+      expect(accept?.if).toContain(guard);
+    expect(accept?.['timeout-minutes']).toBeGreaterThan(0);
+    for (const step of accept?.steps ?? []) {
+      if (step.run !== undefined) expect(step.run).not.toContain('$' + '{{');
+      if (step.uses?.startsWith('actions/checkout@'))
+        expect(step.with?.['persist-credentials']).toBe(false);
+      if (step.uses && !step.uses.startsWith('./'))
+        expect(step.uses).toMatch(/^[\w.-]+\/[\w./-]+@[0-9a-f]{40}$/);
+    }
     expect(accept?.permissions).toEqual({ ...READ, 'id-token': 'write' });
     expect(
       accept?.steps?.[0]?.run ?? accept?.steps?.[0]?.with?.script,
@@ -370,7 +389,8 @@ describe('builder workflows', () => {
     };
     expect(manual.inputs.role).toMatchObject({
       type: 'choice',
-      options: ['baseline', 'fix'],
+      default: 'select-role',
+      options: ['select-role', 'baseline', 'fix'],
     });
     // biome-ignore lint/suspicious/noTemplateCurlyInString: shell expansion in the workflow, not a JS template
     expect(text).toContain('--role "${ROLE}"');
@@ -391,6 +411,10 @@ describe('builder workflows', () => {
     );
     expect(title).toMatch(/^[a-z]+\([a-z0-9-]+\): [a-z]/);
     expect(text).not.toContain('inputs.tool');
+    expect(text).toContain('role must be baseline or fix');
+    expect((await load('release.yml')).text).toContain(
+      "format('Release manual fixed-guest-bump {0} in {1}', inputs.role, inputs.recipe)",
+    );
   });
 
   test('open bump PRs with the bot and let them merge themselves', async () => {
