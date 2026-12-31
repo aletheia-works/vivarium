@@ -12,6 +12,7 @@ WORKFLOWS = Path(".github/workflows")
 SELF = "schedule-watch.yml"
 LABELS = ("type: bug", "scope: ci", "status: schedule-failure")
 BOT = "app/github-actions"
+BOT_COMMENTS = {BOT, "github-actions", "github-actions[bot]"}
 # GitHub starts scheduled runs late under load; vivarium has seen 5.5 hours.
 GRACE = timedelta(hours=12)
 LOOKBACK = timedelta(days=32)
@@ -172,7 +173,17 @@ def check(repo, now, call=gh):
     return lines
 
 
-def report(repo, title, lines, run_url, call=gh, *, observed=None, recovery="Ran cleanly again"):
+def report(
+    repo,
+    title,
+    lines,
+    run_url,
+    call=gh,
+    *,
+    observed=None,
+    recovery="Ran cleanly again",
+    recovered=None,
+):
     def issue(verb, *args):
         return call("issue", verb, *args, "--repo", repo)
 
@@ -186,6 +197,9 @@ def report(repo, title, lines, run_url, call=gh, *, observed=None, recovery="Ran
     )
     marker = f"<!-- schedule-watch-observed: {observed.isoformat()} -->\n" if observed else ""
     if lines and not matches:
+        if recovered is not None and recovered():
+            print(f"Already recovered: {title}")
+            return
         labels = [f"--label={label}" for label in LABELS]
         body = f"Found by {run_url}:\n\n" + "\n".join(lines) + "\n" + marker
         issue("create", f"--title={title}", f"--body={body}", *labels)
@@ -207,20 +221,20 @@ def report(repo, title, lines, run_url, call=gh, *, observed=None, recovery="Ran
                     *(
                         c["body"]
                         for c in view["comments"]
-                        if c.get("author", {}).get("login") == BOT
+                        if c.get("author", {}).get("login") in BOT_COMMENTS
                     ),
                 ]
                 for value in re.findall(r"<!-- schedule-watch-observed: ([0-9T:+.Z-]+) -->", text)
             ]
             last = max(times, default=parse_time(item["createdAt"]))
-            if observed <= last:
+            if not lines and observed <= last:
                 continue
         if not lines:
             issue("close", str(number), "--reason=completed", f"--comment={recovery}: {run_url}")
             continue
         seen = {line for text in texts for line in text.splitlines()}
         new = [line for line in lines if line not in seen]
-        if new or marker:
+        if new or (marker and marker.strip() not in seen):
             body = f"Found by {run_url}:\n\n" + "\n".join(new or lines) + "\n" + marker
             issue("comment", str(number), f"--body={body}")
 
@@ -264,10 +278,18 @@ def operation_title(name, title, run_id):
 
 def release_reports(jobs, run_url, title, run_id, conclusion, started):
     grouped = {}
+    incomplete = set()
     for job in jobs:
         result = job["conclusion"]
         if result == "skipped":
             continue
+        name = job["name"]
+        if name == "Validate fixed guest bump":
+            # Invalid manual input already fails the dispatch with a clear
+            # diagnostic. It cannot recover on rerun with the same inputs.
+            continue
+        operation = RELEASE_OPERATIONS.get(name.split(" / ", 1)[0], "Release (unmapped job)")
+        key = operation_title(operation, title, run_id)
         if (
             result == "cancelled"
             and conclusion != "timed_out"
@@ -276,20 +298,16 @@ def release_reports(jobs, run_url, title, run_id, conclusion, started):
                 for step in job.get("steps", [])
             )
         ):
-            # A pending job superseded by a new run never executed.
+            # A pending job superseded by a new run never executed. If a
+            # matrix was only partly run, its successful jobs prove nothing.
+            incomplete.add(key)
             continue
-        name = job["name"]
-        if name == "Validate fixed guest bump":
-            if result == "success":
-                continue
-            operation = "fixed-guest-bump"
-        else:
-            operation = RELEASE_OPERATIONS.get(name.split(" / ", 1)[0], "Release (unmapped job)")
-        key = operation_title(operation, title, run_id)
         grouped.setdefault(key, []).append(job)
     reports = {}
     for key, active in grouped.items():
         failed = [job for job in active if job["conclusion"] != "success"]
+        if not failed and key in incomplete:
+            continue
         lines = [
             f"- `{job['name']}` {job['conclusion']}: {job.get('html_url') or run_url}"
             for job in failed
@@ -305,23 +323,120 @@ def release_reports(jobs, run_url, title, run_id, conclusion, started):
     return reports
 
 
+def attempt_jobs(repo, run_id, attempt, call):
+    pages = json.loads(
+        call(
+            "api",
+            "--paginate",
+            "--slurp",
+            f"repos/{repo}/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100",
+        )
+    )
+    return [job for page in pages for job in page["jobs"]]
+
+
+def relevant_release_title(operation, title):
+    if operation == "Release":
+        return title in {"Release on main", "Release manual release"} or title.startswith(
+            "Release after .github/workflows/terraform-apply.yml"
+        )
+    if operation == "Merge release PR":
+        return title in {"Release schedule 23 0 * * 1", "Release manual merge-release"}
+    if operation == "runtime-bump":
+        return title in {
+            "Release schedule 0 0 * * 1",
+            "Release manual runtime-bump",
+        } or title.startswith("Release after .github/workflows/repro-regression.yml")
+    if operation == "upstream-bump":
+        return title in {"Release schedule 0 1 * * *", "Release manual upstream-bump"}
+    if operation in {"retire-merged", "formicarium-bump"}:
+        return title in {"Release schedule 30 1 * * *", f"Release manual {operation}"}
+    if operation.startswith("bump "):
+        return title == "Release manual fixed-guest-bump " + operation.removeprefix("bump ")
+    return False
+
+
+def recovered_after(repo, path, operation, observed, run_id, call):
+    # Newer successful work can have been reported before an older parent
+    # run ends. Inspect actual jobs, not the parent conclusion. Bound
+    # history to the normal maximum queue+run window; on missing evidence
+    # retain the failure, rather than suppress it speculatively.
+    try:
+        if operation.endswith(f"(run {run_id})"):
+            run = json.loads(call("api", f"repos/{repo}/actions/runs/{run_id}"))
+            candidates = [run] if run["status"] == "completed" else []
+        else:
+            start = (observed - timedelta(days=1)).replace(microsecond=0)
+            pages = json.loads(
+                call(
+                    "api",
+                    "--method",
+                    "GET",
+                    "--paginate",
+                    "--slurp",
+                    f"repos/{repo}/actions/workflows/{Path(path).name}/runs",
+                    "-f",
+                    "branch=main",
+                    "-f",
+                    "status=completed",
+                    "-f",
+                    f"created=>={start.isoformat()}",
+                    "-F",
+                    "per_page=100",
+                )
+            )
+            candidates = [run for page in pages for run in page["workflow_runs"]]
+        for run in candidates:
+            if (
+                run.get("head_branch") != "main"
+                or (run.get("head_repository") or {}).get("full_name") != repo
+            ):
+                continue
+            if parse_time(run["updated_at"]) <= observed:
+                continue
+            started = run["run_started_at"]
+            title = run["display_title"]
+            if path == ".github/workflows/release.yml":
+                if not (run["id"] == run_id or relevant_release_title(operation, title)):
+                    continue
+                jobs = attempt_jobs(repo, run["id"], run["run_attempt"], call)
+                if (
+                    operation == f"Release startup (run {run_id})"
+                    and jobs
+                    and parse_time(started) > observed
+                ):
+                    return True
+                result = release_reports(
+                    jobs, run["html_url"], title, run["id"], run["conclusion"], started
+                ).get(operation)
+                if result is not None and not result[0] and result[1] > observed:
+                    return True
+            elif run["conclusion"] == "success" and parse_time(started) > observed:
+                name = Path(path).stem
+                if name in {"fixed-guest-build", "fixed-guest-release", "fixed-guest-bump"}:
+                    name = title or f"{name} (run {run['id']})"
+                if name == operation:
+                    return True
+    except (subprocess.CalledProcessError, ValueError, KeyError, TypeError) as exc:
+        print(
+            f"Recovery history unavailable for {operation}: {type(exc).__name__}", file=sys.stderr
+        )
+    return False
+
+
 def report_run(repo, path, conclusion, run_id, attempt, run_url, title, started, call=gh):
     if path == ".github/workflows/release.yml":
-        pages = json.loads(
-            call(
-                "api",
-                "--paginate",
-                "--slurp",
-                f"repos/{repo}/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100",
-            )
-        )
-        jobs = [job for page in pages for job in page["jobs"]]
+        jobs = attempt_jobs(repo, run_id, attempt, call)
         reports = release_reports(jobs, run_url, title, run_id, conclusion, started)
         if not jobs and conclusion in {"failure", "timed_out"}:
             reports[f"Release startup (run {run_id})"] = (
                 [f"- {conclusion}: {run_url}"],
                 parse_time(started),
             )
+        elif jobs and attempt > 1:
+            # A rerun which reached the jobs has recovered the startup
+            # condition even if a subsequent operation fails separately.
+            reports[f"Release startup (run {run_id})"] = ([], parse_time(started))
         errors = []
         for operation, (failures, stamp) in reports.items():
             try:
@@ -338,6 +453,9 @@ def report_run(repo, path, conclusion, run_id, attempt, run_url, title, started,
                     call,
                     observed=stamp,
                     recovery=recovery,
+                    recovered=lambda operation=operation, stamp=stamp: recovered_after(
+                        repo, path, operation, stamp, run_id, call
+                    ),
                 )
             except (subprocess.CalledProcessError, ValueError, KeyError) as exc:
                 errors.append(operation)
@@ -352,7 +470,15 @@ def report_run(repo, path, conclusion, run_id, attempt, run_url, title, started,
     if name in {"fixed-guest-build", "fixed-guest-release", "fixed-guest-bump"}:
         name = title or f"{name} (run {run_id})"
     lines = [] if conclusion == "success" else [f"- `{name}` {conclusion}: {run_url}"]
-    report(repo, f"{name} failed on schedule", lines, run_url, call, observed=parse_time(started))
+    report(
+        repo,
+        f"{name} failed on schedule",
+        lines,
+        run_url,
+        call,
+        observed=parse_time(started),
+        recovered=lambda: recovered_after(repo, path, name, parse_time(started), run_id, call),
+    )
 
 
 class FakeGh:
@@ -527,11 +653,28 @@ def self_test():
         conclusion="timed_out",
     )
 
+    assert (
+        reports(
+            [
+                {"name": "retire-merged / list tracked pull requests", "conclusion": "success"},
+                {"name": "retire-merged / retire jj", "conclusion": "cancelled", "steps": []},
+            ],
+            conclusion="cancelled",
+        )
+        == {}
+    )
+    assert reports([{"name": "Validate fixed guest bump", "conclusion": "failure"}]) == {}
+
     class RunGh(FakeGh):
         def __call__(self, *args):
             if args[0] == "api":
-                assert args[-1] == "repos/o/r/actions/runs/12/attempts/2/jobs?per_page=100"
-                return json.dumps([{"jobs": jobs[:3]}, {"jobs": jobs[3:]}])
+                if args[-1] == "repos/o/r/actions/runs/12/attempts/2/jobs?per_page=100":
+                    return json.dumps([{"jobs": jobs[:3]}, {"jobs": jobs[3:]}])
+                if args[-1] == "repos/o/r/actions/runs/12":
+                    return json.dumps({"status": "in_progress"})
+                if "repos/o/r/actions/workflows/release.yml/runs" in args:
+                    return json.dumps([{"workflow_runs": []}])
+                raise AssertionError(args)
             return super().__call__(*args)
 
     old = {
@@ -555,10 +698,103 @@ def self_test():
     assert fake.verbs() == ["create", "view", "create"], fake.calls
     assert not any(c[1] == "close" for c in fake.calls)
 
+    # Bot comments are returned without the app/ prefix by gh issue view.
+    fake = RunGh(
+        [old],
+        {
+            17: {
+                "body": f"<!-- schedule-watch-observed: {earlier} -->",
+                "comments": [
+                    {
+                        "author": {"login": "github-actions"},
+                        "body": f"<!-- schedule-watch-observed: {stamp} -->",
+                    }
+                ],
+            }
+        },
+    )
+    report(
+        "o/r", old["title"], [], "run", fake, observed=parse_time(earlier) + timedelta(minutes=1)
+    )
+    assert fake.verbs() == ["view"], fake.calls
+    report(
+        "o/r", old["title"], ["- older failure link"], "older", fake, observed=parse_time(earlier)
+    )
+    assert fake.verbs() == ["view", "view", "comment"], fake.calls
+
+    class RecoveredGh(RunGh):
+        def __call__(self, *args):
+            if args[0] == "api" and "repos/o/r/actions/workflows/release.yml/runs" in args:
+                return json.dumps(
+                    [
+                        {
+                            "workflow_runs": [
+                                {
+                                    "id": 13,
+                                    "run_attempt": 1,
+                                    "head_branch": "main",
+                                    "head_repository": {"full_name": "o/r"},
+                                    "updated_at": (t + timedelta(hours=2)).isoformat(),
+                                    "run_started_at": (t + timedelta(hours=1)).isoformat(),
+                                    "display_title": "Release manual retire-merged",
+                                    "html_url": "newer",
+                                    "conclusion": "success",
+                                }
+                            ]
+                        }
+                    ]
+                )
+            if (
+                args[0] == "api"
+                and args[-1] == "repos/o/r/actions/runs/13/attempts/1/jobs?per_page=100"
+            ):
+                return json.dumps(
+                    [
+                        {
+                            "jobs": [
+                                {
+                                    "name": "retire-merged / list tracked pull requests",
+                                    "conclusion": "success",
+                                    "started_at": (t + timedelta(hours=1)).isoformat(),
+                                }
+                            ]
+                        }
+                    ]
+                )
+            return super().__call__(*args)
+
+    fake = RecoveredGh()
+    report(
+        "o/r",
+        "retire-merged failed on schedule",
+        ["- late"],
+        "old",
+        fake,
+        observed=t,
+        recovered=lambda: recovered_after(
+            "o/r", ".github/workflows/release.yml", "retire-merged", t, 12, fake
+        ),
+    )
+    assert fake.verbs() == [], fake.calls
+
     fake = RunGh([old, other], {17: {"body": "", "comments": []}})
     newer = (t + timedelta(hours=1)).isoformat()
     report("o/r", old["title"], [], "run", fake, observed=parse_time(newer))
     assert fake.verbs() == ["view", "close"], fake.calls
+
+    startup = {
+        "number": 19,
+        "title": "Release startup (run 12) failed on schedule",
+        "author": {"login": BOT},
+        "createdAt": earlier,
+    }
+    fake = RunGh(
+        [startup], {19: {"body": f"<!-- schedule-watch-observed: {earlier} -->", "comments": []}}
+    )
+    report_run(
+        "o/r", ".github/workflows/release.yml", "failure", 12, 2, "run", "title", stamp, fake
+    )
+    assert any(c[1:3] == ("close", "19") for c in fake.calls), fake.calls
 
     class FailingGh(RunGh):
         def __call__(self, *args):

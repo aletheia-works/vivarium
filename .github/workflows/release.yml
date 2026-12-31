@@ -263,9 +263,12 @@ jobs:
         run: |
           set -euo pipefail
           case "$RECIPE" in
-            *..*) exit 1 ;;
+            *..*) echo "recipe path must not contain .." >&2; exit 1 ;;
           esac
-          [[ "$RECIPE" =~ ^src/layer1_wasm/[A-Za-z0-9_./-]+/recipe[.]json$ ]] || exit 1
+          if ! [[ "$RECIPE" =~ ^src/layer1_wasm/[A-Za-z0-9_./-]+/recipe[.]json$ ]]; then
+            echo "recipe path must be src/layer1_wasm/.../recipe.json" >&2
+            exit 1
+          fi
           case "$ROLE" in
             baseline|fix) ;;
             *) echo "role must be baseline or fix" >&2; exit 1 ;;
