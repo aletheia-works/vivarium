@@ -1,9 +1,7 @@
 name: fixed-guest-bump
 
-run-name: bump ${{ inputs.role }} in ${{ inputs.recipe }}
-
 on:
-  workflow_dispatch:
+  workflow_call:
     inputs:
       recipe:
         description: Path of the recipe.json under src/layer1_wasm
@@ -12,14 +10,12 @@ on:
       role:
         description: Which guest of the recipe to move
         required: true
-        type: choice
-        options:
-          - baseline
-          - fix
+        type: string
 
 permissions:
   contents: read
   actions: read
+  id-token: write
 
 concurrency:
   group: fixed-guest-bump
@@ -74,7 +70,7 @@ jobs:
         run: |
           set -euo pipefail
           bun run src/cli.ts bump \
-            --workflow fixed-guest-bump.yml \
+            --workflow release.yml \
             --recipe "${GITHUB_WORKSPACE}/${RECIPE}" \
             --role "${ROLE}" \
             --work "${RUNNER_TEMP}/fgb-bump" > "${RUNNER_TEMP}/bump.json"
@@ -105,7 +101,6 @@ jobs:
         uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
           client-id: ${{ vars.BOT_CLIENT_ID }}
-          private-key: ${{ secrets.BOT_PRIVATE_KEY }}
           permission-contents: write
           permission-pull-requests: write
 

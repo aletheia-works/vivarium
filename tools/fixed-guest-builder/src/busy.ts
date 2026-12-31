@@ -7,6 +7,9 @@ import type { GitHubApi, RunJob } from './github.ts';
 export const isBuildJob = (job: RunJob): boolean =>
   job.name.startsWith('build ');
 
+export const isBumpJob = (job: RunJob): boolean =>
+  /^(fixed-guest-bump \/ )?bump (baseline|fix)$/.test(job.name);
+
 export async function checkNotBusy(
   api: GitHubApi,
   workflowFile: string,

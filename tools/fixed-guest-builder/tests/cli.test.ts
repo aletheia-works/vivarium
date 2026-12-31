@@ -234,6 +234,14 @@ describe('main', () => {
   test('exits 2 when another run of the workflow is active', async () => {
     const api = new FakeGitHub();
     api.runs = [{ id: 99, status: 'in_progress' }];
+    api.jobs.set(99, [
+      {
+        name: 'fixed-guest-bump / bump baseline',
+        status: 'in_progress',
+        conclusion: null,
+        steps: [],
+      },
+    ]);
     const terminal = io({
       GITHUB_TOKEN: 'ghs_test_token_value',
       GITHUB_REPOSITORY: 'aletheia-works/vivarium',
@@ -246,7 +254,7 @@ describe('main', () => {
         [
           'bump',
           '--workflow',
-          'fixed-guest-bump.yml',
+          'release.yml',
           '--recipe',
           'r.json',
           '--role',

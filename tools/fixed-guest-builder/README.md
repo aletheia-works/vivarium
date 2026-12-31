@@ -66,7 +66,9 @@ Publishing needs no approval. The build starts by hand or from
    plan file, checks that its SHA256 equals the one `prepare` reported and
    that it still matches the set, checks that the repository is still in
    `allowlist.json`, and publishes.
-4. The `accept` job writes the published build as `accepted` into every
+4. A successful build/release run starts **Release** on trusted `main`.
+   Its fixed-guest-accept job verifies the publishing run and uses the
+   published artifact as data, then writes the build as `accepted` into every
    guest under `src/layer1_wasm/*/recipe.json` whose `tool`, `repository`
    and `commit` are the build's. When that changes a recipe, it opens a pull
    request as `aletheia-works-bot` on `fixed-guest-accept/<tool>-<key>` that
@@ -119,14 +121,16 @@ default and deletes nothing. The scheduled run deletes.
 ## Moving a guest to a newer commit
 
 **fixed-guest-watch** runs daily and whenever a `recipe.json` changes on
-`main`. It starts **fixed-guest-bump** for each guest behind what its
+`main`. It dispatches the **Release** workflow's fixed-guest-bump operation
+for each guest behind what its
 `reference` follows, and **fixed-guest-build** for one guest whose `commit` has
 no accepted build, unless a build run is active. The merge of the accept pull
-request starts it again for the next guest. A failed run of any of the three
+request starts it again for the next guest. A failed scheduled/manual operation or publication acceptance
 opens an Issue through **Schedule watch**. An accept pull request whose
 regression run fails stays open, and the site keeps the accepted build.
 
-**fixed-guest-bump** can also be started by hand with the recipe path and the
+**Release** with `operation=fixed-guest-bump` can also be started by hand
+with the recipe path and the
 guest's role (`baseline` or `fix`). The guest must name what it follows:
 `reference.branch`, or `reference.release` set to `latest` for the repository's
 latest stable GitHub release. The commit is read with `git ls-remote`; PR pages

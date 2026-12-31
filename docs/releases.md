@@ -38,8 +38,9 @@ version is updated too.
 
 ## Weekly merge
 
-**Merge release PR** runs every Monday at **09:23 JST (00:23 UTC)**.
-GitHub may delay scheduled runs. You can also run this workflow manually
+The **Release** workflow's merge-release operation runs every Monday at **09:23 JST (00:23 UTC)**.
+GitHub may delay scheduled runs. You can also run **Release** manually
+with `operation=merge-release`
 from Actions on `main`, or merge a release PR yourself.
 
 The workflow selects an open, non-draft PR targeting `main` with the
@@ -63,7 +64,7 @@ publication completes in separate workflows.
 ## Credentials and rollout
 
 Release Please uses the existing `aletheia-works-bot` installation
-(`BOT_CLIENT_ID` and `BOT_PRIVATE_KEY`) with Contents, Issues, and Pull
+(`BOT_CLIENT_ID` via workload federation, no private key) with Contents, Issues, and Pull
 requests write permissions. Its installation token lets release PRs run CI
 and tags trigger publishing. npm and JSR publishing use OIDC.
 
@@ -73,13 +74,22 @@ run triggers reconciliation again, allowing initial rollout to proceed
 once the labels exist. Release automation runs only in
 `aletheia-works/vivarium` on `main`.
 
+The App authenticates only from the trusted `release.yml` entrypoint on
+`main` for push, schedule, workflow_dispatch and workflow_run. The scheduled
+pin and retirement operations are reusable workflows called by this
+entrypoint. Dependabot and autofix signals have no App credentials; the
+entrypoint verifies their live PR before taking action. Guest build and
+publication retain their separate permissions; acceptance is performed
+after the verified successful publication run. The old App key must
+remain available to other repositories until their migrations are proven.
+
 ## Recovery
 
 If Release Please fails, fix the reported App permissions or configuration
 error, then run **Release** from Actions on `main` to resume reconciliation.
 
 If the weekly merge request fails, fix its reported error and run
-**Merge release PR** on `main` again. If auto-merge is waiting, inspect the
+**Release** with `operation=merge-release` on `main` again. If auto-merge is waiting, inspect the
 PR's checks, conflicts, and unresolved review threads. Repository auto-merge
 and squash merging must remain enabled; OpenTofu manages these settings.
 

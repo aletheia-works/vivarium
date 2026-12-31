@@ -2,7 +2,7 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { acceptBuild, parsePublishedBuild } from './accept.ts';
 import { bumpGuest } from './bump.ts';
-import { checkNotBusy, isBuildJob } from './busy.ts';
+import { checkNotBusy, isBuildJob, isBumpJob } from './busy.ts';
 import { parseAllowlist } from './declaration.ts';
 import { BuildError } from './errors.ts';
 import { createGitHubApi, type GitHubApi } from './github.ts';
@@ -234,6 +234,7 @@ async function command(
         api(),
         required(flags, 'workflow'),
         runId(environment(io, 'GITHUB_RUN_ID')),
+        isBumpJob,
       );
       const work = resolve(required(flags, 'work'));
       await mkdir(work, { recursive: true });

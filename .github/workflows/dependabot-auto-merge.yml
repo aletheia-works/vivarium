@@ -7,14 +7,20 @@ on:
       - reopened
       - synchronize
 
-permissions:
-  contents: write
-  pull-requests: write
+permissions: {}
 
+# This unprivileged signal runs on the PR. The Release workflow receives its
+# completion on main and independently verifies the live PR before minting
+# an app token. Never execute PR code or pass secrets here.
 jobs:
-  auto-merge:
-    uses: aletheia-works/.github/.github/workflows/dependabot-auto-merge.yml@ff8a89828194b6afe8e1a4f2de0a55a493a4d7f0 # v1.10.0
-    # The bot sets up the merge so that it starts main's push workflows.
-    # Only a Dependabot secret reaches a run that Dependabot starts.
-    secrets:
-      BOT_PRIVATE_KEY: ${{ secrets.BOT_PRIVATE_KEY }}
+  candidate:
+    name: Signal Dependabot PR
+    if: >-
+      github.repository == 'aletheia-works/vivarium' &&
+      github.event.pull_request.user.login == 'dependabot[bot]' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.base.ref == 'main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: echo 'Dependabot PR candidate; main will verify the live head.'

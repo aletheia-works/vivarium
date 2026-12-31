@@ -63,7 +63,7 @@ jobs:
           set -euo pipefail
           jq -r '.bumps[] | [.recipe, .role] | @tsv' "${RUNNER_TEMP}/watch.json" |
             while IFS=$'\t' read -r recipe role; do
-              gh workflow run fixed-guest-bump.yml --ref main -f recipe="${recipe}" -f role="${role}"
+              gh workflow run release.yml --ref main -f operation=fixed-guest-bump -f recipe="${recipe}" -f role="${role}"
             done
 
       - name: Start the build

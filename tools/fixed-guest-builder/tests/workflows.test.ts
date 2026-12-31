@@ -46,7 +46,7 @@ async function load(name: string): Promise<{ text: string; flow: Workflow }> {
 const TRIGGERS: Record<(typeof NAMES)[number], string[]> = {
   'fixed-guest-build.yml': ['workflow_dispatch'],
   'fixed-guest-release.yml': ['workflow_dispatch', 'workflow_call'],
-  'fixed-guest-bump.yml': ['workflow_dispatch'],
+  'fixed-guest-bump.yml': ['workflow_call'],
   'fixed-guest-prune.yml': ['schedule', 'workflow_dispatch'],
   'fixed-guest-watch.yml': ['schedule', 'push', 'workflow_dispatch'],
 };
@@ -63,9 +63,12 @@ const PERMISSIONS: Record<
   },
   'fixed-guest-release.yml': {
     workflow: {},
-    jobs: { prepare: READ, publish: WRITE, accept: READ },
+    jobs: { prepare: READ, publish: WRITE },
   },
-  'fixed-guest-bump.yml': { workflow: READ, jobs: { bump: undefined } },
+  'fixed-guest-bump.yml': {
+    workflow: { ...READ, 'id-token': 'write' },
+    jobs: { bump: undefined },
+  },
   'fixed-guest-prune.yml': {
     workflow: {},
     jobs: { prune: { contents: 'write', 'pull-requests': 'read' } },
@@ -193,7 +196,7 @@ describe('builder workflows', () => {
   test('plan without write access and write the Release under that plan, with no approval environment', async () => {
     const { flow } = await load('fixed-guest-release.yml');
     const { prepare, publish } = flow.jobs;
-    expect(Object.keys(flow.jobs)).toEqual(['prepare', 'publish', 'accept']);
+    expect(Object.keys(flow.jobs)).toEqual(['prepare', 'publish']);
     for (const job of Object.values(flow.jobs))
       expect(job.environment).toBeUndefined();
     const plan = prepare?.steps?.find((step) => step.name === 'Make the plan');
@@ -226,8 +229,36 @@ describe('builder workflows', () => {
 
   test('accept the published build through a bot pull request, only when a recipe changed', async () => {
     const { flow } = await load('fixed-guest-release.yml');
-    const { publish, accept } = flow.jobs;
-    expect(accept?.needs).toBe('publish');
+    const { publish } = flow.jobs;
+    const { flow: release } = await load('release.yml');
+    const accept = release.jobs['fixed-guest-accept'];
+    expect(accept?.if).toContain(
+      "github.event.workflow_run.conclusion == 'success'",
+    );
+    for (const guard of [
+      "github.repository == 'aletheia-works/vivarium'",
+      "github.ref == 'refs/heads/main'",
+      "github.event_name == 'workflow_run'",
+      "github.event.workflow_run.event == 'workflow_dispatch'",
+      "github.event.workflow_run.head_branch == 'main'",
+      'github.event.workflow_run.head_repository.full_name == github.repository',
+      '.github/workflows/fixed-guest-build.yml',
+      '.github/workflows/fixed-guest-release.yml',
+    ])
+      expect(accept?.if).toContain(guard);
+    expect(accept?.['timeout-minutes']).toBeGreaterThan(0);
+    for (const step of accept?.steps ?? []) {
+      if (step.run !== undefined) expect(step.run).not.toContain('$' + '{{');
+      if (step.uses?.startsWith('actions/checkout@'))
+        expect(step.with?.['persist-credentials']).toBe(false);
+      if (step.uses && !step.uses.startsWith('./'))
+        expect(step.uses).toMatch(/^[\w.-]+\/[\w./-]+@[0-9a-f]{40}$/);
+    }
+    expect(accept?.permissions).toEqual({ ...READ, 'id-token': 'write' });
+    expect(
+      accept?.steps?.[0]?.run ?? accept?.steps?.[0]?.with?.script,
+    ).toContain('publish');
+    expect(flow.jobs.accept).toBeUndefined();
     const checkout = accept?.steps?.find((step) =>
       step.uses?.startsWith('actions/checkout@'),
     );
@@ -239,6 +270,12 @@ describe('builder workflows', () => {
       step.uses?.startsWith('actions/download-artifact@'),
     );
     expect(fetched?.with?.name).toBe(kept?.with?.name);
+    expect(fetched?.with?.['run-id']).toContain('github.event.workflow_run.id');
+    expect(
+      accept?.steps?.find((s) =>
+        s.uses?.startsWith('actions/create-github-app-token@'),
+      )?.with?.['private-key'],
+    ).toBeUndefined();
     const run = accept?.steps?.find((step) =>
       step.run?.includes('src/cli.ts accept'),
     );
@@ -248,9 +285,84 @@ describe('builder workflows', () => {
     );
     expect(pr?.if).toBe("steps.accept.outputs.changed == 'true'");
     const on = flow.on as Record<string, { secrets?: Record<string, unknown> }>;
-    expect(Object.keys(on.workflow_call?.secrets ?? {})).toEqual([
-      'BOT_PRIVATE_KEY',
-    ]);
+    expect(on.workflow_call?.secrets).toBeUndefined();
+  });
+
+  test('only accepts a successful main publish attempt from the expected workflow', async () => {
+    const { flow } = await load('release.yml');
+    const step = flow.jobs['fixed-guest-accept']?.steps?.[0];
+    const script = String(step?.with?.script ?? '');
+    const AsyncFunction = Object.getPrototypeOf(async () => {}).constructor;
+    const run = {
+      id: 12,
+      repository: { id: 1 },
+      head_repository: { id: 1 },
+      head_branch: 'main',
+      event: 'workflow_dispatch',
+      conclusion: 'success',
+      path: '.github/workflows/fixed-guest-build.yml',
+      head_sha: 'a'.repeat(40),
+      run_attempt: 2,
+    };
+    const publish = {
+      name: `release / publish ${'b'.repeat(64)}`,
+      conclusion: 'success',
+    };
+    async function verify(
+      changes: Record<string, unknown> = {},
+      jobs = [publish],
+    ) {
+      const errors: string[] = [];
+      const context = {
+        repo: { owner: 'aletheia-works', repo: 'vivarium' },
+        payload: { repository: { id: 1 }, workflow_run: run },
+      };
+      const github = {
+        rest: {
+          actions: {
+            getWorkflowRun: async () => ({ data: { ...run, ...changes } }),
+            listJobsForWorkflowRunAttempt: () => {},
+          },
+        },
+        paginate: async (
+          _method: unknown,
+          args: { attempt_number: number },
+        ) => {
+          expect(args.attempt_number).toBe(2);
+          return jobs;
+        },
+      };
+      await new AsyncFunction('context', 'github', 'core', script)(
+        context,
+        github,
+        {
+          setFailed: (message: string) => errors.push(message),
+        },
+      );
+      return errors;
+    }
+    expect(await verify()).toEqual([]);
+    expect(
+      await verify({ path: '.github/workflows/fixed-guest-release.yml' }, [
+        { ...publish, name: `publish ${'b'.repeat(64)}` },
+      ]),
+    ).toEqual([]);
+    for (const change of [
+      { head_branch: 'fork' },
+      { head_repository: { id: 9 } },
+      { repository: { id: 9 } },
+      { event: 'pull_request' },
+      { path: '.github/workflows/other.yml' },
+      { conclusion: 'failure' },
+      { head_sha: 'c'.repeat(40) },
+      { run_attempt: 3 },
+    ])
+      expect((await verify(change)).length).toBe(1);
+    expect((await verify({}, [])).length).toBe(1);
+    expect((await verify({}, [publish, publish])).length).toBe(1);
+    expect(
+      (await verify({}, [{ ...publish, conclusion: 'failure' }])).length,
+    ).toBe(1);
   });
 
   test('the build calls the release after a successful build of its own run', async () => {
@@ -265,14 +377,20 @@ describe('builder workflows', () => {
   test('bump one guest by role and name its branch and title by role', async () => {
     const { flow, text } = await load('fixed-guest-bump.yml');
     const inputs = (
-      flow.on.workflow_dispatch as {
+      flow.on.workflow_call as {
         inputs: Record<string, { type: string; options?: string[] }>;
       }
     ).inputs;
     expect(Object.keys(inputs).sort()).toEqual(['recipe', 'role']);
-    expect(inputs.role).toMatchObject({
+    expect(inputs.role).toMatchObject({ type: 'string' });
+    const { flow: release } = await load('release.yml');
+    const manual = release.on.workflow_dispatch as {
+      inputs: Record<string, unknown>;
+    };
+    expect(manual.inputs.role).toMatchObject({
       type: 'choice',
-      options: ['baseline', 'fix'],
+      default: 'select-role',
+      options: ['select-role', 'baseline', 'fix'],
     });
     // biome-ignore lint/suspicious/noTemplateCurlyInString: shell expansion in the workflow, not a JS template
     expect(text).toContain('--role "${ROLE}"');
@@ -293,6 +411,10 @@ describe('builder workflows', () => {
     );
     expect(title).toMatch(/^[a-z]+\([a-z0-9-]+\): [a-z]/);
     expect(text).not.toContain('inputs.tool');
+    expect(text).toContain('role must be baseline or fix');
+    expect((await load('release.yml')).text).toContain(
+      "format('Release manual fixed-guest-bump {0} in {1}', inputs.role, inputs.recipe)",
+    );
   });
 
   test('open bump PRs with the bot and let them merge themselves', async () => {
@@ -334,7 +456,9 @@ describe('builder workflows', () => {
       branches: ['main'],
       paths: ['src/layer1_wasm/*/recipe.json'],
     });
-    expect(text).toContain('gh workflow run fixed-guest-bump.yml --ref main');
+    expect(text).toContain(
+      'gh workflow run release.yml --ref main -f operation=fixed-guest-bump',
+    );
     expect(text).toContain('gh workflow run fixed-guest-build.yml --ref main');
     expect(flow.concurrency).toEqual({
       group: 'fixed-guest-watch',
