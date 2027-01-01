@@ -22,7 +22,7 @@
     "generate-repro-pages": "bun run scripts/generate-repro-pages.ts"
   },
   "devDependencies": {
-    "@aletheia-works/coi-serviceworker": "^0.2.1",
+    "@aletheia-works/coi-serviceworker": "^0.3.0",
     "@biomejs/biome": "^2.6.12",
     "@playwright/test": "^1.66.1",
     "@rspress/core": "^2.2.1",
@@ -31,7 +31,7 @@
     "ajv": "8.21.0",
     "ajv-formats": "3.0.1",
     "jszip": "^3.10.2",
-    "node-html-parser": "^9.0.23",
+    "node-html-parser": "^9.0.25",
     "release-please": "17.6.0",
     "typescript": "^7.1.2"
   },
