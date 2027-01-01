@@ -15,11 +15,11 @@
     "test:unit": "bun test .test.ts"
   },
   "devDependencies": {
-    "@aletheia-works/coi-serviceworker": "^0.2.1",
+    "@aletheia-works/coi-serviceworker": "^0.3.0",
     "@biomejs/biome": "^2.6.12",
     "@playwright/test": "^1.66.1",
     "@types/node": "^26.6.12",
-    "shiki": "^4.8.2",
+    "shiki": "^4.8.3",
     "typescript": "^7.1.2"
   }
 }
