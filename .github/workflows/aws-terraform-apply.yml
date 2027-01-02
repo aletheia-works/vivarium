@@ -1,5 +1,10 @@
 name: AWS Terraform Apply
 
+# Applies infra/aws from main. Like aws-terraform-plan.yml, it lives here
+# rather than in the organization's reusable workflows, which carry no AWS
+# step. The apply role trusts only the aws-apply environment, and only main
+# may deploy to it.
+
 on:
   push:
     branches:
@@ -7,22 +12,41 @@ on:
     paths:
       - 'infra/aws/**'
       - 'src/layer3_previews/**'
-      - '.github/workflows/aws-terraform-apply.yml'
+      - '!infra/aws/README.md'
+      - '!infra/aws/**/*.md'
+      - '!src/layer3_previews/**/*.md'
+  schedule:
+    - cron: '45 3 * * 1'
   workflow_dispatch:
+    inputs:
+      operation:
+        description: Apply, verify a no-change Apply, or renew encrypted state.
+        type: choice
+        options: [apply, verify-apply, backup]
+        default: verify-apply
+        required: true
 
-permissions:
-  contents: read
-  actions: write
-  id-token: write
+permissions: {}
 
+# The Plan also uses this group. Never replace a queued state operation.
 concurrency:
   group: terraform-state-aws
-  cancel-in-progress: false
+  queue: max
 
 jobs:
   apply:
     name: OpenTofu Apply (infra/aws)
-    if: github.repository == 'aletheia-works/vivarium'
+    if: >-
+      github.repository == 'aletheia-works/vivarium' &&
+      github.ref == 'refs/heads/main' && github.run_attempt == 1 &&
+      (github.event_name == 'push' ||
+       (github.event_name == 'workflow_dispatch' && contains(fromJSON('["apply", "verify-apply"]'), inputs.operation)))
+    permissions:
+      contents: read
+      actions: write
+      id-token: write
+    outputs:
+      state-published: ${{ steps.publish.outputs.published }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     environment: aws-apply
@@ -33,6 +57,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      - name: Read current AWS state
+        id: state
+        uses: aletheia-works/.github/.github/actions/aws-state@abe4548edf21d102fd124ba8afbe74ea02db7ba3 # shared AWS state OIDC action
+        with:
+          client-id: ${{ vars.BOT_CLIENT_ID }}
+          operation: read
 
       - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with:
@@ -72,44 +103,51 @@ jobs:
             echo 'TF_ENCRYPTION_EOF'
           } >> "$GITHUB_ENV"
 
-      # vars.* is fixed when the run is queued, before the previous apply saves its state.
-      - name: Read LATEST_AWS_APPLY_RUN_ID
-        id: state
-        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
-        with:
-          github-token: ${{ secrets.TF_TOKEN_GITHUB }}
-          script: |
-            try {
-              const { data } = await github.rest.actions.getRepoVariable({ owner: context.repo.owner, repo: context.repo.repo, name: 'LATEST_AWS_APPLY_RUN_ID' });
-              core.setOutput('run-id', data.value);
-            } catch (error) {
-              if (error.status !== 404) throw error;
-            }
-
       - name: Download state artifact
-        if: steps.state.outputs.run-id != ''
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: terraform-state-aws
           path: infra/aws/
           run-id: ${{ steps.state.outputs.run-id }}
-          github-token: ${{ secrets.GITHUB_TOKEN }}
+          github-token: ${{ github.token }}
 
       - run: tofu init -input=false -lockfile=readonly
-      - name: Tofu Plan
+
+      - name: Prepare saved AWS Plan
+        id: plan
         env:
           TF_VAR_preview_github_client_id: ${{ vars.PREVIEW_GITHUB_CLIENT_ID }}
           TF_VAR_preview_github_client_secret: ${{ secrets.PREVIEW_GITHUB_CLIENT_SECRET }}
-        run: tofu plan -input=false -no-color -out=tfplan
+          REQUIRE_NO_CHANGES: ${{ github.event_name == 'workflow_dispatch' && inputs.operation == 'verify-apply' }}
+        run: |
+          set -euo pipefail
+          code=0
+          tofu plan -input=false -no-color -detailed-exitcode -out=tfplan > plan_output.txt 2>&1 || code=$?
+          echo "AWS Plan exit: $code"
+          if [[ "$code" != 0 && "$code" != 2 ]]; then
+            echo "::error::AWS Plan failed; no Apply was attempted."
+            exit 1
+          fi
+          if [[ "$REQUIRE_NO_CHANGES" == true && "$code" != 0 ]]; then
+            echo "::error::Verification requires a no-change AWS Plan; no Apply was attempted."
+            exit 1
+          fi
+
+          if [[ "$code" == 2 ]]; then
+            echo 'has-changes=true' >> "$GITHUB_OUTPUT"
+          fi
 
       - name: End the MicroVMs of the images the plan deletes
+        if: steps.plan.outputs.has-changes == 'true'
         run: |
           set -euo pipefail
           plan=$(tofu show -json tfplan)
           jq -r '.resource_changes[] | select(.type == "awscc_lambda_microvm_image" and (.change.actions | index("delete"))) | .change.before.image_arn // error("\(.address) has no image_arn")' <<<"$plan" |
             xargs node preview-proxy/end-microvms.mjs
 
-      - run: tofu apply -input=false -no-color tfplan
+      - name: Apply saved AWS Plan
+        id: apply
+        run: tofu apply -input=false -no-color tfplan
 
       - name: List the preview links
         run: |
@@ -121,29 +159,58 @@ jobs:
             echo "Sign-in callback: $(tofu output -raw preview_sign_in_callback)"
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Upload state artifact
-        id: upload
-        if: always() && hashFiles('infra/aws/terraform.tfstate') != ''
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      # Preserve a usable encrypted partial state if an Apply failed.
+      # A preflight failure does not publish the merely downloaded artifact.
+      - name: Publish encrypted AWS state
+        id: publish
+        if: >-
+          always() && steps.state.outcome == 'success' &&
+          contains(fromJSON('["success", "failure"]'), steps.apply.outcome) &&
+          hashFiles('infra/aws/terraform.tfstate') != ''
+        uses: aletheia-works/.github/.github/actions/aws-state@abe4548edf21d102fd124ba8afbe74ea02db7ba3 # shared AWS state OIDC action
         with:
-          name: terraform-state-aws
-          path: infra/aws/terraform.tfstate
-          retention-days: 90
-          overwrite: true
-          if-no-files-found: error
+          client-id: ${{ vars.BOT_CLIENT_ID }}
+          operation: publish
+          expected-run-id: ${{ steps.state.outputs.run-id }}
 
-      # GITHUB_TOKEN cannot write repository variables.
-      - name: Point LATEST_AWS_APPLY_RUN_ID at this run
-        if: always() && steps.upload.outcome == 'success'
+      - name: Require published state after successful Apply
+        if: always() && steps.apply.outcome == 'success' && steps.publish.outputs.published != 'true'
+        run: |
+          echo "::error::AWS Apply completed but its state pointer was not published; investigate before another Apply."
+          exit 1
+
+  request-backup:
+    needs: apply
+    if: needs.apply.result == 'success' && needs.apply.outputs.state-published == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Dispatch fresh backup
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
-          github-token: ${{ secrets.TF_TOKEN_GITHUB }}
           script: |
-            const name = 'LATEST_AWS_APPLY_RUN_ID';
-            const value = String(context.runId);
-            try {
-              await github.rest.actions.updateRepoVariable({ owner: context.repo.owner, repo: context.repo.repo, name, value });
-            } catch (error) {
-              if (error.status !== 404) throw error;
-              await github.rest.actions.createRepoVariable({ owner: context.repo.owner, repo: context.repo.repo, name, value });
-            }
+            await github.rest.actions.createWorkflowDispatch({
+              ...context.repo, workflow_id: 'aws-terraform-apply.yml', ref: 'main',
+              inputs: { operation: 'backup' },
+            });
+
+  backup:
+    name: Renew encrypted AWS state
+    if: >-
+      github.repository == 'aletheia-works/vivarium' &&
+      github.ref == 'refs/heads/main' && github.run_attempt == 1 &&
+      ((github.event_name == 'schedule' && github.event.schedule == '45 3 * * 1') ||
+       (github.event_name == 'workflow_dispatch' && inputs.operation == 'backup'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: write
+      id-token: write
+    steps:
+      - uses: aletheia-works/.github/.github/actions/aws-state@abe4548edf21d102fd124ba8afbe74ea02db7ba3 # shared AWS state OIDC action
+        with:
+          client-id: ${{ vars.BOT_CLIENT_ID }}
+          operation: backup

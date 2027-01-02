@@ -186,9 +186,16 @@ would not do: it is fixed when the run is queued, so an apply queued behind
 another one started from the state before it, undid what the earlier one had
 built, and saved that older state.
 
-Retry a failed apply with a new run (`gh workflow run aws-terraform-apply.yml
---ref main`), not a re-run: a re-run applies the commit it was started for,
-which may be older than `main`.
+The AWS Apply workflow authenticates to GitHub through the shared Bot's
+OIDC federation policy. A state artifact and its current pointer must
+already exist. A workflow- or documentation-only merge does not Apply.
+
+Use a fresh manual run with operation `backup` to renew encrypted state
+without AWS credentials, or `verify-apply` to check and apply a saved
+zero-change Plan. Verification refuses changes before terminating any
+MicroVM or applying. For a reviewed intended change, choose `apply`.
+Do not re-run an older Apply; run the current `main` instead. Successful
+Apply publishes its encrypted state and dispatches a separate backup.
 
 The account runs other stacks, so the roles are narrow. Both read through
 `tofu-read` ([bootstrap/read-policy.json.tftpl](bootstrap/read-policy.json.tftpl)).

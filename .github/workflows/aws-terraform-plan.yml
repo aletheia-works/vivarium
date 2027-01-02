@@ -14,8 +14,8 @@ permissions:
   id-token: write
 
 concurrency:
-  group: aws-terraform-plan-${{ github.event.pull_request.number }}
-  cancel-in-progress: true
+  group: terraform-state-aws
+  queue: max
 
 jobs:
   # pull_request_target hands the plan role and the state passphrase to the

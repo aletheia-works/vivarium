@@ -1,32 +1,16 @@
 name: AWS Terraform State Backup
 
+# Retained only until the replacement backup and Apply are proven.
 on:
-  schedule:
-    - cron: '45 3 * * 1'
-
-  workflow_run:
-    workflows: ['AWS Terraform Apply']
-    types:
-      - completed
-
   workflow_dispatch:
 
-permissions:
-  contents: read
-  actions: write
+permissions: {}
 
 jobs:
-  backup:
-    if: |
-      github.repository == 'aletheia-works/vivarium' &&
-      vars.LATEST_AWS_APPLY_RUN_ID != '' &&
-      (github.event_name != 'workflow_run' ||
-       github.event.workflow_run.conclusion == 'success')
-    uses: aletheia-works/.github/.github/workflows/terraform-state-backup.yml@ff8a89828194b6afe8e1a4f2de0a55a493a4d7f0 # v1.10.0
-    with:
-      state_artifact_name: terraform-state-aws
-      state_run_id_variable: LATEST_AWS_APPLY_RUN_ID
-      module_label: aws
-      working_directory: infra/aws
-    secrets:
-      TF_TOKEN_GITHUB: ${{ secrets.TF_TOKEN_GITHUB }}
+  retired:
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    steps:
+      - run: |
+          echo "::error::Use operation=backup on AWS Terraform Apply."
+          exit 1
