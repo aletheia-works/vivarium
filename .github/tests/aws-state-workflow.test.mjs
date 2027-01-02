@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { test } from 'node:test';
 
 const read = (name) =>
@@ -44,8 +44,12 @@ test('AWS Backup never assumes AWS credentials and uses the exact event', () => 
   assert.doesNotMatch(apply, /TF_TOKEN_GITHUB|vars\.LATEST_AWS_APPLY_RUN_ID/);
   assert.match(apply, /group: terraform-state-aws\n {2}queue: max/);
   assert.match(plan, /group: terraform-state-aws\n {2}queue: max/);
-  const retired = read('aws-terraform-state-backup');
-  assert.doesNotMatch(retired, /schedule:|workflow_run:|secrets:|uses:/);
+  assert.equal(
+    existsSync(
+      new URL('../workflows/aws-terraform-state-backup.yml', import.meta.url),
+    ),
+    false,
+  );
 });
 
 test('Apply uses live state and gates actual AWS mutation on an approved saved plan', () => {
