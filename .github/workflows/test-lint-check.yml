@@ -30,5 +30,8 @@ jobs:
           rustup component add rustfmt clippy
           rustup target add wasm32-wasip1
 
+      - name: Test Projects event routing
+        run: node --test .github/tests/project-fields.test.cjs
+
       - name: Run polyglot lint
         run: mise run lint:all

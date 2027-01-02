@@ -1,158 +1,37 @@
 name: Project field updates
+run-name: Project field event ${{ github.run_id }} (${{ github.event_name }}:${{ github.event.action }})
 
 on:
   pull_request_target:
+    branches: [main]
     types: [opened, closed]
   issues:
     types: [opened, closed]
 
 permissions: {}
 
-env:
-  GH_TOKEN: ${{ secrets.PROJECTS_TOKEN }}
-  PROJECT_OWNER: aletheia-works
-  PROJECT_NUMBER: "1"
-  PR_STARTED_FIELD_NAME: Started At
-  PR_MERGED_FIELD_NAME: Merged At
-  ISSUE_OPENED_FIELD_NAME: Opened At
-  ISSUE_CLOSED_FIELD_NAME: Closed At
-
 jobs:
-  update-fields:
-    name: Update roadmap date fields
+  forward:
+    if: github.repository == 'aletheia-works/vivarium'
     runs-on: ubuntu-latest
-
+    timeout-minutes: 5
     steps:
-      - name: Write date field
+      - name: Record event identity (no credentials or checkout)
         env:
           EVENT_NAME: ${{ github.event_name }}
           ACTION: ${{ github.event.action }}
-          PR_NODE_ID: ${{ github.event.pull_request.node_id }}
-          PR_OPENED_AT: ${{ github.event.pull_request.created_at }}
-          PR_MERGED_AT: ${{ github.event.pull_request.merged_at }}
-          PR_MERGED: ${{ github.event.pull_request.merged }}
-          ISSUE_NODE_ID: ${{ github.event.issue.node_id }}
-          ISSUE_OPENED_AT: ${{ github.event.issue.created_at }}
-          ISSUE_CLOSED_AT: ${{ github.event.issue.closed_at }}
-          ISSUE_STATE_REASON: ${{ github.event.issue.state_reason }}
+          NUMBER: ${{ github.event.pull_request.number || github.event.issue.number }}
+          NODE_ID: ${{ github.event.pull_request.node_id || github.event.issue.node_id }}
         run: |
-          set -euo pipefail
+          jq -n --arg event "$EVENT_NAME" --arg action "$ACTION" \
+            --arg number "$NUMBER" --arg node "$NODE_ID" \
+            --arg run "$GITHUB_RUN_ID" --arg attempt "$GITHUB_RUN_ATTEMPT" \
+            '{event: $event, action: $action, number: $number, node: $node, run: $run, attempt: $attempt}' \
+            > "$RUNNER_TEMP/project-event.json"
 
-          case "$EVENT_NAME" in
-            pull_request_target)
-              CONTENT_ID="$PR_NODE_ID"
-              case "$ACTION" in
-                opened)
-                  FIELD_NAME="$PR_STARTED_FIELD_NAME"
-                  DATE_VALUE="${PR_OPENED_AT%%T*}"
-                  ;;
-                closed)
-                  if [[ "$PR_MERGED" != "true" ]]; then
-                    echo "PR closed without merging; nothing to update."
-                    exit 0
-                  fi
-                  FIELD_NAME="$PR_MERGED_FIELD_NAME"
-                  DATE_VALUE="${PR_MERGED_AT%%T*}"
-                  ;;
-                *)
-                  echo "Unhandled PR action: $ACTION" >&2
-                  exit 0
-                  ;;
-              esac
-              ;;
-            issues)
-              CONTENT_ID="$ISSUE_NODE_ID"
-              case "$ACTION" in
-                opened)
-                  FIELD_NAME="$ISSUE_OPENED_FIELD_NAME"
-                  DATE_VALUE="${ISSUE_OPENED_AT%%T*}"
-                  ;;
-                closed)
-                  if [[ "$ISSUE_STATE_REASON" != "completed" ]]; then
-                    echo "Issue closed as '${ISSUE_STATE_REASON:-null}' (not completed); nothing to update."
-                    exit 0
-                  fi
-                  FIELD_NAME="$ISSUE_CLOSED_FIELD_NAME"
-                  DATE_VALUE="${ISSUE_CLOSED_AT%%T*}"
-                  ;;
-                *)
-                  echo "Unhandled issue action: $ACTION" >&2
-                  exit 0
-                  ;;
-              esac
-              ;;
-            *)
-              echo "Unhandled event: $EVENT_NAME" >&2
-              exit 0
-              ;;
-          esac
-
-          # shellcheck disable=SC2016  # $owner / $number are GraphQL
-          # variables resolved by the server from the -f/-F flags above;
-          # letting the shell expand them would send an empty query.
-          project_data=$(gh api graphql \
-            -f owner="$PROJECT_OWNER" \
-            -F number="$PROJECT_NUMBER" \
-            -f query='
-              query($owner: String!, $number: Int!) {
-                organization(login: $owner) {
-                  projectV2(number: $number) {
-                    id
-                    fields(first: 50) {
-                      nodes {
-                        ... on ProjectV2Field {
-                          id
-                          name
-                          dataType
-                        }
-                      }
-                    }
-                  }
-                }
-              }')
-
-          PROJECT_ID=$(echo "$project_data" | jq -r '.data.organization.projectV2.id')
-          FIELD_ID=$(echo "$project_data" \
-            | jq -r --arg n "$FIELD_NAME" \
-                '.data.organization.projectV2.fields.nodes[] | select(.name == $n and .dataType == "DATE") | .id')
-
-          if [[ -z "$PROJECT_ID" || "$PROJECT_ID" == "null" ]]; then
-            echo "Could not resolve $PROJECT_OWNER/projects/$PROJECT_NUMBER (token scope?)." >&2
-            exit 1
-          fi
-          if [[ -z "$FIELD_ID" ]]; then
-            echo "Date field '$FIELD_NAME' not found on project." >&2
-            exit 1
-          fi
-
-          # shellcheck disable=SC2016  # GraphQL variables, not shell ones.
-          add_result=$(gh api graphql \
-            -f projectId="$PROJECT_ID" \
-            -f contentId="$CONTENT_ID" \
-            -f query='
-              mutation($projectId: ID!, $contentId: ID!) {
-                addProjectV2ItemById(input: { projectId: $projectId, contentId: $contentId }) {
-                  item { id }
-                }
-              }')
-          ITEM_ID=$(echo "$add_result" | jq -r '.data.addProjectV2ItemById.item.id')
-
-          # shellcheck disable=SC2016  # GraphQL variables, not shell ones.
-          gh api graphql \
-            -f projectId="$PROJECT_ID" \
-            -f itemId="$ITEM_ID" \
-            -f fieldId="$FIELD_ID" \
-            -f date="$DATE_VALUE" \
-            -f query='
-              mutation($projectId: ID!, $itemId: ID!, $fieldId: ID!, $date: Date!) {
-                updateProjectV2ItemFieldValue(input: {
-                  projectId: $projectId
-                  itemId: $itemId
-                  fieldId: $fieldId
-                  value: { date: $date }
-                }) {
-                  projectV2Item { id }
-                }
-              }' >/dev/null
-
-          echo "Set '$FIELD_NAME' on item $ITEM_ID to $DATE_VALUE."
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: project-event-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/project-event.json
+          retention-days: 2
+          if-no-files-found: error
